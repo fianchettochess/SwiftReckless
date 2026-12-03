@@ -30,12 +30,20 @@ adaptation.
 > dependency on a maintained fork rather than vendored source; see
 > [Reckless engine facts](#reckless-engine-facts).
 
+## Requirements
+
+| Requirement | Version / Support |
+|---|---|
+| Swift | 6.0+ (`swift-tools-version: 6.0`) |
+| Platforms | macOS 10.15+, iOS 13+, tvOS 13+, watchOS 6+, visionOS 1+, Android, Linux, Windows |
+| Dependencies | None for prebuilt Apple `RecklessFFI.xcframework`; Rust toolchain (`cargo` / `cargo-ndk`) when rebuilding native archives |
+
 ## Installation
 
 Add SwiftReckless to your package dependencies:
 
 ```swift
-.package(url: "https://github.com/fianchettochess/SwiftReckless.git", from: "0.9.10")
+.package(url: "https://github.com/fianchettochess/SwiftReckless.git", from: "0.9.16")
 ```
 
 > [!WARNING]
