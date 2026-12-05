@@ -230,6 +230,60 @@ private func recklessLog(_ message: String) {
     FileHandle.standardError.write(Data((message + "\n").utf8))
 }
 
+/// Process-wide lifetime gate: at most one native engine exists at a time
+/// (`RecklessBridge.h`: one live engine). Held from just before `rk_create` until
+/// just after `rk_destroy` has joined the engine thread, so a create that overlaps
+/// a shutdown still running on another thread WAITS for it instead of failing.
+/// A condition rather than a bare lock because acquire and release run on
+/// different threads. Mirrors SwiftStockfish's lifecycle gate, except that the
+/// wait here is bounded: a leaked engine yields `nil` after the timeout rather
+/// than a hang (Fianchetto-ixdp.311).
+final class RecklessLifetimeGate: @unchecked Sendable {
+    static let shared = RecklessLifetimeGate()
+    /// How long `RecklessEngine.init` waits for a previous engine to finish.
+    static let createTimeout: TimeInterval = 5
+
+    private let condition = NSCondition()
+    private var isHeld = false
+    private var waiters = 0
+
+    /// Take the gate, waiting up to `timeout` seconds for the holder to release
+    /// it. Returns false on timeout; the gate is then NOT held by the caller.
+    func acquire(timeout: TimeInterval) -> Bool {
+        condition.lock()
+        defer { condition.unlock() }
+        let deadline = Date(timeIntervalSinceNow: timeout)
+        waiters += 1
+        condition.broadcast()  // wakes `waitForWaiters`
+        defer { waiters -= 1 }
+        while isHeld {
+            if !condition.wait(until: deadline) && isHeld { return false }
+        }
+        isHeld = true
+        return true
+    }
+
+    /// Release the gate. Must pair with a successful `acquire`.
+    func release() {
+        condition.lock()
+        isHeld = false
+        condition.broadcast()
+        condition.unlock()
+    }
+
+    /// Test seam: block until `count` callers are parked inside `acquire`, so a
+    /// test can prove a create is waiting without sleeping. False on timeout.
+    func waitForWaiters(_ count: Int, timeout: TimeInterval) -> Bool {
+        condition.lock()
+        defer { condition.unlock() }
+        let deadline = Date(timeIntervalSinceNow: timeout)
+        while waiters < count {
+            if !condition.wait(until: deadline) && waiters < count { return false }
+        }
+        return true
+    }
+}
+
 /// A live Reckless engine instance.
 ///
 /// Talk to it in UCI: send commands with ``send(_:)`` and read replies from
@@ -312,7 +366,8 @@ public final class RecklessEngine: @unchecked Sendable {
     ///   if the net file in `networkDirectory` is missing or does not match its
     ///   pinned SHA-256 (re-provision it with
     ///   ``RecklessNetworkLoader/ensure(in:progress:)``), if the Rust FFI
-    ///   layer could not start it, if another engine is currently live, or if
+    ///   layer could not start it, if another engine is still live (or still
+    ///   shutting down) after a 5 s wait, or if
     ///   an earlier failed startup left its engine thread unjoined (which
     ///   poisons the process's engine slot). Each of these logs a distinct
     ///   line to stderr; the stub case is a build-configuration problem and no
@@ -357,7 +412,20 @@ public final class RecklessEngine: @unchecked Sendable {
             return nil
         }
 
+        // Wait for any previous engine's shutdown to finish: the native layer
+        // allows one live engine, and rk_create fails if it overlaps one still
+        // being destroyed on another thread. Held until shutdown() has called
+        // rk_destroy, or released below if creation fails.
+        guard RecklessLifetimeGate.shared.acquire(timeout: RecklessLifetimeGate.createTimeout) else {
+            recklessLog(
+                "[RecklessEngine] another engine was still live after "
+                    + "\(Int(RecklessLifetimeGate.createTimeout)) s; not creating a second one"
+            )
+            outputStorage.finish()
+            return nil
+        }
         guard let ref = netFile.path.withCString({ rk_create($0) }) else {
+            RecklessLifetimeGate.shared.release()
             outputStorage.finish()
             return nil
         }
@@ -408,6 +476,8 @@ public final class RecklessEngine: @unchecked Sendable {
         guard !isShutdown else { return }
         isShutdown = true
         rk_destroy(engine)
+        // Only now may another engine be created (see RecklessLifetimeGate).
+        RecklessLifetimeGate.shared.release()
         outputStorage.finish()
     }
 
