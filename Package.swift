@@ -390,7 +390,7 @@ let package = Package(
         // bestmove. A convenience CLI entry point that exercises the live engine
         // outside the test harness; I/O is per-instance (no stdout/fd redirect),
         // so its output won't collide with the test capture harness or other
-        // subsystems. (Only one live engine per process — see RecklessEngine.)
+        // subsystems. (Several engines may be live at once — see RecklessEngine.)
         //
         // Usage (Apple binary arm, after staging rust/networks/*.nnue):
         //   swift run reckless-smoke

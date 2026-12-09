@@ -43,7 +43,7 @@ adaptation.
 Add SwiftReckless to your package dependencies:
 
 ```swift
-.package(url: "https://github.com/fianchettochess/SwiftReckless.git", from: "0.9.16")
+.package(url: "https://github.com/fianchettochess/SwiftReckless.git", from: "0.9.18")
 ```
 
 > [!WARNING]
@@ -139,12 +139,16 @@ further callbacks can fire.
 
 I/O is **per-instance**: each engine owns its own channel and callback, with **no
 stdout/fd redirection** (a deliberate change from an earlier stdout-hijack spike).
-The Rust FFI enforces **one live engine per process** with a lifecycle gate,
-because the engine owns process-global tables / NNUE weights. Sequential
-lifetimes are supported by fork tag `swiftreckless-v0.9.1`: a clean
-`rk_destroy` joins the worker pool, unloads the NNUE network, and releases the
-lifecycle slot so a later `rk_create` can start a fresh engine. Overlapping
-lifetimes are still rejected with `NULL`.
+**Several engines may be live in one process.** Each has its own threads, search
+state, transposition table and output callback; the engine's only process-wide
+data — the NNUE weights and the lookup tables — is read-only during search and
+shared. The FFI loads the net with the first live engine, counts a reference
+per engine, and unloads it (~60 MB) when the last engine is destroyed; a later
+`rk_create` reloads it. All live engines must use the same net contents. With
+`Threads 1`, a search on an engine running alongside others gives the same
+output (apart from `time`/`nps`) as on an engine running alone, so a host can
+search several positions in parallel. Each extra engine costs its `Hash` plus a
+few MB of search state.
 
 ## Build model
 

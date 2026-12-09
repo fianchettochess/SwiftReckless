@@ -26,9 +26,9 @@
 // one: a staging step deleted, renamed, reordered after the test, or left
 // pointing at a net filename this file no longer expects.
 //
-// This crate has exactly ONE engine test, so cargo test's default parallelism
-// cannot introduce an unrelated engine. The test itself verifies that overlap
-// fails promptly and a clean destroy permits a complete second lifetime.
+// This file has exactly ONE engine test. It verifies that an overlapping engine
+// can start and that a clean destroy permits a complete second lifetime;
+// multi_instance.rs covers concurrent engines.
 
 use creckless::ffi::{
     rk_ffi_create, rk_ffi_destroy, rk_ffi_send_command, rk_ffi_set_output_callback,
@@ -161,16 +161,12 @@ fn ffi_uci_isready_bestmove() {
         "timed out waiting for bestmove"
     );
 
-    // Overlap is rejected immediately rather than entering the process-global
-    // engine — overlapping lifetimes are never safe (shared net + tables).
+    // A second, overlapping engine starts and shares the net (Fianchetto-6n4f);
+    // multi_instance.rs covers concurrent searches in depth.
     let second_net = CString::new(NET_PATH).unwrap();
-    let reject_started = Instant::now();
     let overlapping = unsafe { rk_ffi_create(second_net.as_ptr()) };
-    assert!(overlapping.is_null(), "overlapping create was not rejected");
-    assert!(
-        reject_started.elapsed() < Duration::from_secs(1),
-        "overlapping create did not fail promptly"
-    );
+    assert!(!overlapping.is_null(), "overlapping create was rejected");
+    unsafe { rk_ffi_destroy(overlapping) };
 
     let t0 = Instant::now();
     unsafe { rk_ffi_destroy(engine) };
@@ -179,8 +175,8 @@ fn ffi_uci_isready_bestmove() {
         "rk_ffi_destroy hung"
     );
 
-    // A clean destroy releases the lifecycle slot and unloads the net
-    // (fork swiftreckless-v0.9.1): a SECOND full lifetime must work —
+    // A clean destroy of the last engine unloads the net: a SECOND full
+    // lifetime must work, reloading it —
     // create, handshake, search, destroy.
     let restart = unsafe { rk_ffi_create(second_net.as_ptr()) };
     assert!(

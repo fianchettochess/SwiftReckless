@@ -4,18 +4,28 @@
 //
 // ── Threading model ──────────────────────────────────────────────────────────
 //
-// PER-INSTANCE I/O — LIFECYCLES SERIALIZED
+// PER-INSTANCE ENGINES — SHARED READ-ONLY NET (Fianchetto-6n4f)
 // Each engine instance owns an mpsc channel (Sender in EngineState; Receiver
-// passed into reckless::run_io on a dedicated thread).  UCI output is routed
-// through an Arc<Mutex<SharedCallback>> that the engine thread captures in a
-// closure.  There is NO fd redirection, NO dup2, NO pipe — fd 0 and fd 1 are
-// never touched.  The app's stdout is free for the lifetime of the engine.
+// passed into reckless::run_io on a dedicated thread), its own search state,
+// transposition table and worker pool, and its own output sink (the fork routes
+// every engine-owned thread's UCI output to the sink of the engine that spawned
+// it).  There is NO fd redirection, NO dup2, NO pipe — fd 0 and fd 1 are
+// never touched.  Any number of engines may be live at once.
+//
+// What IS process-global in the engine, and how each is shared safely:
+//   * NNUE weights (`reckless::nnue::PARAMETERS`, ~60 MB): immutable once
+//     installed. `NetRegistry` below loads them on the first create, counts a
+//     reference per live engine, and unloads on the last clean destroy.
+//   * Attack/cuckoo/threat lookup tables (`static mut` in lookup.rs and
+//     nnue/threats.rs): written exactly once under `std::sync::Once` by the
+//     first `run_io`, read-only afterwards; concurrent first calls block until
+//     initialisation completes.
+//   * Everything else a search touches (TT, histories, counters, status,
+//     thread pool, settings) lives in the engine's own SharedContext.
 //
 // rk_ffi_create:
-//   0. Acquire a process-wide lifecycle lease. I/O is per-instance, but the
-//      engine's NNUE weights/tables are global and overlapping searches are not
-//      safe. The pinned fork makes initialization restart-safe, so a clean
-//      destroy releases this lease for a later sequential lifetime.
+//   0. Take a NetLease: load the net if no engine holds it, else reuse it
+//      (after checking that the requested file is the same net).
 //   1. Create an mpsc channel (tx stored in EngineState; rx consumed by the
 //      engine thread).
 //   2. Create Arc<Mutex<SharedCallback>> shared between EngineState and the
@@ -23,6 +33,12 @@
 //   3. Spawn ONE engine thread: calls reckless::run_io(VecDeque::new(), rx,
 //      Box::new(move |line| { /* look up C callback + call it */ })).
 //      This thread blocks reading from the channel until "quit" or channel close.
+//
+// STUCK-THREAD POISON IS PER INSTANCE. If the startup handshake times out and
+// the engine thread cannot be joined, create returns NULL, detaches that
+// thread and leaks ITS NetLease, so the net can never be unloaded underneath
+// it. Other engines — already live or created later — are unaffected: the
+// detached thread owns no process-wide slot and its output sink is its own.
 //
 // rk_ffi_send_command:
 //   tx.send(cmd_string) — thread-safe by mpsc contract.
@@ -40,7 +56,9 @@
 //      processed; also guarantees the channel is closed so run_io sees
 //      Err(RecvError) if the quit message raced.
 //   C. Join the engine thread.  After join all UCI output has been delivered.
-//   D. Drop the Box<EngineState> — resources freed.
+//   D. Drop the Box<EngineState> — resources freed, including its NetLease
+//      (the last lease unloads the net; the engine thread and its whole
+//      worker pool are joined by then).
 //
 //   WHY THIS ORDER IS DEADLOCK-FREE:
 //   - The engine thread only blocks on channel recv() or search.  It holds no
@@ -91,64 +109,201 @@ struct EngineState {
     engine_handle: Option<thread::JoinHandle<()>>,
     /// Shared callback state (also held by the engine thread's output closure).
     shared_cb: Arc<Mutex<SharedCallback>>,
-    /// Held from create until the engine thread is joined and state is freed.
-    /// Reckless's NNUE weights/tables are process-global even though I/O is
-    /// per-instance, so overlapping engines are not safe.
-    _lifecycle_lease: LifecycleLease,
+    /// This engine's reference on the shared NNUE net. Declared after
+    /// `engine_handle`, and only dropped once destroy has joined the engine
+    /// thread, so the net outlives every reader.
+    _net_lease: NetLease,
 }
 
 // SAFETY: See SharedCallback above.
 unsafe impl Send for EngineState {}
 unsafe impl Sync for EngineState {}
 
-// ── Process-wide engine lifecycle gate ───────────────────────────────────────
+// ── Shared NNUE net: load once, refcount, unload on last destroy ────────────
 
-struct LifecycleState {
-    /// True while an engine lifetime holds the process slot. Overlapping
-    /// engines are never safe (the NNUE net and lookup tables are
-    /// process-global). A CLEAN destroy releases the slot and a new engine
-    /// may start — the pinned fork (swiftreckless-v0.9.1+) Once-guards its
-    /// table initializers and supports net unload, so repeated lifetimes
-    /// are safe. The stuck-thread teardown path in rk_ffi_create
-    /// `mem::forget`s its lease instead, leaving `live` set forever: a
-    /// detached engine thread may still be running, so the process slot is
-    /// deliberately poisoned for the remainder of the process.
-    live: bool,
+struct NetRegistry {
+    /// Live (or deliberately leaked) leases. The net is installed iff > 0.
+    refs: usize,
+    /// Path the installed net was read from, and that file's identity when it
+    /// was read: a create naming the same, unchanged file skips the 60 MB read.
+    path: Option<String>,
+    identity: Option<FileIdentity>,
+    /// Content fingerprint of the installed net. Any create that cannot take
+    /// the fast path (another path, or the same path whose file has changed)
+    /// must read a net with this fingerprint, or it would silently evaluate
+    /// with weights it did not ask for.
+    fingerprint: u64,
+    /// Diagnostics: how many times a net was read and installed.
+    loads: u64,
 }
 
-struct LifecycleGate {
-    state: Mutex<LifecycleState>,
-}
-
-impl LifecycleGate {
-    fn try_acquire(&'static self) -> Option<LifecycleLease> {
-        let mut state = self.state.lock().unwrap();
-        if state.live {
-            return None;
-        }
-        state.live = true;
-        Some(LifecycleLease { gate: self })
-    }
-
-    fn release(&self) {
-        self.state.lock().unwrap().live = false;
-    }
-}
-
-fn lifecycle_gate() -> &'static LifecycleGate {
-    static GATE: OnceLock<LifecycleGate> = OnceLock::new();
-    GATE.get_or_init(|| LifecycleGate {
-        state: Mutex::new(LifecycleState { live: false }),
+fn net_registry() -> &'static Mutex<NetRegistry> {
+    static REGISTRY: OnceLock<Mutex<NetRegistry>> = OnceLock::new();
+    REGISTRY.get_or_init(|| {
+        Mutex::new(NetRegistry {
+            refs: 0,
+            path: None,
+            identity: None,
+            fingerprint: 0,
+            loads: 0,
+        })
     })
 }
 
-struct LifecycleLease {
-    gate: &'static LifecycleGate,
+fn lock_net_registry() -> std::sync::MutexGuard<'static, NetRegistry> {
+    // Nothing panics while holding this lock, but never let a poisoned lock
+    // turn every later create/destroy into a panic across the C boundary.
+    net_registry()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-impl Drop for LifecycleLease {
+/// A cheap, non-cryptographic content fingerprint. The Swift layer already
+/// verifies the pinned SHA-256 before every create; this only has to tell two
+/// different nets apart within one process.
+fn net_fingerprint(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0x9E37_79B9_7F4A_7C15 ^ bytes.len() as u64;
+    let mut chunks = bytes.chunks_exact(8);
+    for chunk in &mut chunks {
+        let word = u64::from_le_bytes(chunk.try_into().unwrap());
+        hash = (hash ^ word).wrapping_mul(0x0000_0100_0000_01B3).rotate_left(29);
+    }
+    for &byte in chunks.remainder() {
+        hash = (hash ^ byte as u64).wrapping_mul(0x0000_0100_0000_01B3);
+    }
+    hash
+}
+
+/// One engine's reference on the shared net. Dropping the last one unloads
+/// the net. A stuck engine thread's lease is `mem::forget`-ed instead, so the
+/// net stays resident for that thread for the rest of the process.
+struct NetLease {
+    _private: (),
+}
+
+/// Cheap identity of a file on disk: a replaced or rewritten net changes at
+/// least one of these.
+#[derive(Clone, PartialEq, Eq, Debug)]
+struct FileIdentity {
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+    #[cfg(unix)]
+    device: u64,
+    #[cfg(unix)]
+    inode: u64,
+}
+
+fn file_identity(path: &str) -> Result<FileIdentity, String> {
+    let metadata =
+        std::fs::metadata(path).map_err(|e| format!("failed to stat net file '{path}': {e}"))?;
+    #[cfg(unix)]
+    use std::os::unix::fs::MetadataExt;
+    Ok(FileIdentity {
+        len: metadata.len(),
+        modified: metadata.modified().ok(),
+        #[cfg(unix)]
+        device: metadata.dev(),
+        #[cfg(unix)]
+        inode: metadata.ino(),
+    })
+}
+
+impl NetLease {
+    fn acquire(path: &str) -> Result<NetLease, String> {
+        // Fast path: engines already share the net read from this very file,
+        // and the file is unchanged since — no read at all.
+        let identity_before_read = file_identity(path)?;
+        {
+            let mut registry = lock_net_registry();
+            if registry.refs > 0
+                && registry.path.as_deref() == Some(path)
+                && registry.identity.as_ref() == Some(&identity_before_read)
+            {
+                registry.refs += 1;
+                return Ok(NetLease { _private: () });
+            }
+        }
+
+        // Read and fingerprint the ~60 MB file OUTSIDE the registry lock, so a
+        // slow disk never stalls other creates or a destroy's unload.
+        let bytes =
+            std::fs::read(path).map_err(|e| format!("failed to read net file '{path}': {e}"))?;
+        let fingerprint = net_fingerprint(&bytes);
+
+        // Commit under the lock. Two creates may both have read; whichever
+        // commits first installs the net, and the other is checked against it.
+        let mut registry = lock_net_registry();
+        if registry.refs > 0 {
+            if fingerprint != registry.fingerprint {
+                return Err(format!(
+                    "net file '{path}' differs from the net already shared by live engines \
+                     ('{}'); every concurrent engine must use the same net",
+                    registry.path.as_deref().unwrap_or("?")
+                ));
+            }
+            if registry.path.as_deref() == Some(path) {
+                // Same contents under a new identity (touched or replaced with
+                // an identical file): remember it so the next create is fast.
+                registry.identity = Some(identity_before_read);
+            }
+            registry.refs += 1;
+            return Ok(NetLease { _private: () });
+        }
+
+        eprintln!("[creckless] rk_ffi_create: loading NNUE net from {path}");
+        // Installing (a 60 MB copy) stays under the lock so it is ordered
+        // against the last lease's unload.
+        match reckless::nnue::load_network(&bytes) {
+            Ok(()) => {}
+            // Unreachable with refs == 0 unless a net was installed outside this
+            // registry; keep the pre-registry "continue" behaviour.
+            Err(e) if e.contains("already loaded") => {
+                eprintln!("[creckless] rk_ffi_create: NNUE net already loaded, continuing")
+            }
+            Err(e) => return Err(format!("load_network failed: {e}")),
+        }
+        eprintln!(
+            "[creckless] rk_ffi_create: NNUE net loaded ({} bytes)",
+            bytes.len()
+        );
+        registry.refs = 1;
+        registry.path = Some(path.to_owned());
+        registry.identity = Some(identity_before_read);
+        registry.fingerprint = fingerprint;
+        registry.loads += 1;
+        Ok(NetLease { _private: () })
+    }
+}
+
+impl Drop for NetLease {
     fn drop(&mut self) {
-        self.gate.release();
+        let mut registry = lock_net_registry();
+        registry.refs -= 1;
+        if registry.refs == 0 {
+            registry.path = None;
+            registry.identity = None;
+            registry.fingerprint = 0;
+            // SAFETY: refs == 0 means every engine that could read the net has
+            // had its engine thread (and therefore its run_io worker pool and
+            // listener) joined — leases are only dropped after that join — and
+            // stuck engines leak their lease, so they never get here. Unloading
+            // under the registry lock orders it before any later load.
+            unsafe { reckless::nnue::unload_network() };
+        }
+    }
+}
+
+/// Test and diagnostic hooks (not part of the C ABI).
+#[doc(hidden)]
+pub mod diagnostics {
+    /// How many times a net file has been read and installed in this process.
+    pub fn net_load_count() -> u64 {
+        super::lock_net_registry().loads
+    }
+
+    /// Live engines holding the shared net (including leaked stuck engines).
+    pub fn net_reference_count() -> usize {
+        super::lock_net_registry().refs
     }
 }
 
@@ -252,7 +407,7 @@ where
 /// `network_path` must be a valid NUL-terminated C string (not NULL).
 #[no_mangle]
 pub unsafe extern "C" fn rk_ffi_create(network_path: *const c_char) -> *mut c_void {
-    // ── 0. Load NNUE net from the supplied path ───────────────────────────────
+    // ── 0. Reference (loading if needed) the NNUE net at the supplied path ────
     if network_path.is_null() {
         eprintln!("[creckless] rk_ffi_create: network_path is NULL — net is required");
         return std::ptr::null_mut();
@@ -264,41 +419,14 @@ pub unsafe extern "C" fn rk_ffi_create(network_path: *const c_char) -> *mut c_vo
             return std::ptr::null_mut();
         }
     };
-    // Reject overlapping engine lifetimes before touching the process-global
-    // tables; see LifecycleState. After a clean rk_ffi_destroy the slot is
-    // released and a fresh lifetime may start (fork swiftreckless-v0.9.1+).
-    let lifecycle_lease = match lifecycle_gate().try_acquire() {
-        Some(lease) => lease,
-        None => {
-            eprintln!(
-                "[creckless] rk_ffi_create: engine lifetime unavailable; \
-                 an engine is live (or a failed lifetime poisoned the process)"
-            );
+    // Several engines may be live at once; they share the read-only net.
+    let net_lease = match NetLease::acquire(&net_path_str) {
+        Ok(lease) => lease,
+        Err(e) => {
+            eprintln!("[creckless] rk_ffi_create: {e}");
             return std::ptr::null_mut();
         }
     };
-    eprintln!("[creckless] rk_ffi_create: loading NNUE net from {net_path_str}");
-    let net_bytes = match std::fs::read(&net_path_str) {
-        Ok(b) => b,
-        Err(e) => {
-            eprintln!("[creckless] rk_ffi_create: failed to read net file '{net_path_str}': {e}");
-            return std::ptr::null_mut();
-        }
-    };
-    match reckless::nnue::load_network(&net_bytes) {
-        Ok(()) => eprintln!(
-            "[creckless] rk_ffi_create: NNUE net loaded ({} bytes)",
-            net_bytes.len()
-        ),
-        Err(e) => {
-            if e.contains("already loaded") {
-                eprintln!("[creckless] rk_ffi_create: NNUE net already loaded, continuing");
-            } else {
-                eprintln!("[creckless] rk_ffi_create: load_network failed: {e}");
-                return std::ptr::null_mut();
-            }
-        }
-    }
 
     // ── 1. Create the command channel ─────────────────────────────────────────
     let (tx, rx) = std::sync::mpsc::channel::<String>();
@@ -348,10 +476,10 @@ pub unsafe extern "C" fn rk_ffi_create(network_path: *const c_char) -> *mut c_vo
                 }),
             );
         });
-        // run_io normally clears this itself, but an unwind skips its trailing
-        // cleanup. Clear the process-global sink before the Swift callback
-        // context can be released by shutdown.
-        reckless::set_output_sink(None);
+        // run_io's output sink is per engine and scoped to run_io (restored on
+        // unwind too), and run_io joins every thread it started before it
+        // returns or unwinds, so no engine output can follow this point except
+        // the sentinel below.
         if !completed_without_panic {
             eprintln!("[creckless] reckless engine panicked; terminating this engine instance");
         }
@@ -374,9 +502,9 @@ pub unsafe extern "C" fn rk_ffi_create(network_path: *const c_char) -> *mut c_vo
         Ok(handle) => handle,
         Err(error) => {
             eprintln!("[creckless] rk_ffi_create: failed to spawn engine thread: {error}");
-            // No engine thread exists; free the just-loaded net so the
-            // released lifetime leaves no residue.
-            reckless::nnue::unload_network();
+            // No engine thread exists; dropping the lease unloads the net if no
+            // other engine holds it.
+            drop(net_lease);
             return std::ptr::null_mut();
         }
     };
@@ -391,17 +519,22 @@ pub unsafe extern "C" fn rk_ffi_create(network_path: *const c_char) -> *mut c_vo
         drop(tx);
         if engine_handle.is_finished() {
             let _ = engine_handle.join();
-            // Thread joined: no engine-owned thread can touch the net.
-            reckless::nnue::unload_network();
+            // Thread joined: this engine can no longer touch the net.
+            drop(net_lease);
         } else {
             // Rust has no safe way to kill a stuck thread. Detach it so the C
-            // caller receives NULL after the bounded timeout, and permanently
-            // poison the process lifecycle slot (the forgotten lease keeps
-            // `live` set) so no later engine can race the still-running
-            // thread. The net is deliberately NOT unloaded here — the
-            // detached thread may still read it. Closing tx above lets a
-            // merely slow (not stuck) loop observe EOF and exit eventually.
-            std::mem::forget(lifecycle_lease);
+            // caller receives NULL after the bounded timeout, and leak THIS
+            // engine's net lease so the net is never unloaded under the
+            // still-running thread. The poison is per instance: the detached
+            // thread holds no process-wide slot and writes only to its own
+            // output sink, so other engines keep working and new ones can
+            // still start. Closing tx above lets a merely slow (not stuck)
+            // loop observe EOF and exit eventually.
+            eprintln!(
+                "[creckless] rk_ffi_create: engine thread did not stop; detaching it \
+                 and keeping the net loaded for it"
+            );
+            std::mem::forget(net_lease);
             drop(engine_handle);
         }
         return std::ptr::null_mut();
@@ -412,7 +545,7 @@ pub unsafe extern "C" fn rk_ffi_create(network_path: *const c_char) -> *mut c_vo
         sender: Mutex::new(Some(tx)),
         engine_handle: Some(engine_handle),
         shared_cb,
-        _lifecycle_lease: lifecycle_lease,
+        _net_lease: net_lease,
     });
 
     eprintln!("[creckless] rk_ffi_create: engine started (per-instance I/O, no fd redirect)");
@@ -454,17 +587,14 @@ pub unsafe extern "C" fn rk_ffi_destroy(engine: *mut c_void) {
         eprintln!("[creckless] destroy: engine thread joined");
     }
 
-    // ── Step 3b: free the ~60 MB NNUE net ────────────────────────────────────
-    // Safe exactly here: the engine thread is joined and its worker pool
-    // joins its threads on drop (fork swiftreckless-v0.9.1), so no
-    // engine-owned thread can still read the net. This returns the host
-    // process to its no-engine memory baseline; the next rk_ffi_create
-    // reloads the net from disk.
-    reckless::nnue::unload_network();
-
-    // ── Step 4: Box drops here ────────────────────────────────────────────────
+    // ── Step 4: free state, releasing this engine's net lease ────────────────
+    // Safe exactly here: the engine thread is joined, and run_io joins its
+    // worker pool and listener before returning, so no thread of THIS engine
+    // can still read the net. If it was the last lease the ~60 MB net is
+    // unloaded, returning the host to its no-engine memory baseline; the next
+    // rk_ffi_create reloads it from disk.
+    drop(state);
     eprintln!("[creckless] destroy: complete");
-    // state drops at end of scope — EngineState freed.
 }
 
 /// Register a callback for UCI output lines.

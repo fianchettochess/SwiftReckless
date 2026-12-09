@@ -19,12 +19,12 @@
 //  `init` first checks the net's complete pinned SHA-256 (memoized per path,
 //  size and modification date) and returns nil if it is missing or damaged.
 //
-//  CONCURRENCY: one `RecklessEngine` at a time — the Rust engine owns
-//  process-global tables, so the FFI rejects overlap. Sequential lifetimes
-//  are supported (fork swiftreckless-v0.9.1+): a clean `shutdown()` unloads
-//  the ~60 MB net and releases the process slot, and a later `init` starts a
-//  fresh engine. `@unchecked Sendable` is backed by the teardown lock
-//  below and the Rust mutex/channel implementation.
+//  CONCURRENCY: several `RecklessEngine`s may be live at once (Fianchetto-6n4f).
+//  Each has its own search thread(s), transposition table, search state and
+//  output; all share one read-only copy of the ~60 MB NNUE net and the
+//  engine's lookup tables. The net loads with the first live engine and
+//  unloads when the last one shuts down. `@unchecked Sendable` is backed by
+//  the teardown lock below and the Rust mutex/channel implementation.
 //
 
 import Foundation
@@ -230,60 +230,6 @@ private func recklessLog(_ message: String) {
     FileHandle.standardError.write(Data((message + "\n").utf8))
 }
 
-/// Process-wide lifetime gate: at most one native engine exists at a time
-/// (`RecklessBridge.h`: one live engine). Held from just before `rk_create` until
-/// just after `rk_destroy` has joined the engine thread, so a create that overlaps
-/// a shutdown still running on another thread WAITS for it instead of failing.
-/// A condition rather than a bare lock because acquire and release run on
-/// different threads. Mirrors SwiftStockfish's lifecycle gate, except that the
-/// wait here is bounded: a leaked engine yields `nil` after the timeout rather
-/// than a hang (Fianchetto-ixdp.311).
-final class RecklessLifetimeGate: @unchecked Sendable {
-    static let shared = RecklessLifetimeGate()
-    /// How long `RecklessEngine.init` waits for a previous engine to finish.
-    static let createTimeout: TimeInterval = 5
-
-    private let condition = NSCondition()
-    private var isHeld = false
-    private var waiters = 0
-
-    /// Take the gate, waiting up to `timeout` seconds for the holder to release
-    /// it. Returns false on timeout; the gate is then NOT held by the caller.
-    func acquire(timeout: TimeInterval) -> Bool {
-        condition.lock()
-        defer { condition.unlock() }
-        let deadline = Date(timeIntervalSinceNow: timeout)
-        waiters += 1
-        condition.broadcast()  // wakes `waitForWaiters`
-        defer { waiters -= 1 }
-        while isHeld {
-            if !condition.wait(until: deadline) && isHeld { return false }
-        }
-        isHeld = true
-        return true
-    }
-
-    /// Release the gate. Must pair with a successful `acquire`.
-    func release() {
-        condition.lock()
-        isHeld = false
-        condition.broadcast()
-        condition.unlock()
-    }
-
-    /// Test seam: block until `count` callers are parked inside `acquire`, so a
-    /// test can prove a create is waiting without sleeping. False on timeout.
-    func waitForWaiters(_ count: Int, timeout: TimeInterval) -> Bool {
-        condition.lock()
-        defer { condition.unlock() }
-        let deadline = Date(timeIntervalSinceNow: timeout)
-        while waiters < count {
-            if !condition.wait(until: deadline) && waiters < count { return false }
-        }
-        return true
-    }
-}
-
 /// A live Reckless engine instance.
 ///
 /// Talk to it in UCI: send commands with ``send(_:)`` and read replies from
@@ -296,12 +242,16 @@ final class RecklessLifetimeGate: @unchecked Sendable {
 ///   A missing or damaged net makes `init` return `nil`.  Run
 ///   ``RecklessNetworkLoader/ensure(in:progress:)`` first.
 ///
-/// - Important: Only ONE `RecklessEngine` may be alive in a process at a
-///   time (the Rust engine owns process-global state), but sequential
-///   lifetimes are supported: after ``shutdown()`` a later `init` starts a
-///   fresh engine and reloads the net from disk. UCI options reset to
-///   defaults per lifetime — callers must re-send any `setoption` state
-///   (every in-app search path already re-sends MultiPV before `go`).
+/// - Important: Several engines may be alive at once. Each is independent —
+///   own search thread(s), transposition table (`Hash`), options and output —
+///   and they share one read-only copy of the NNUE net, so each extra engine
+///   costs its `Hash` plus a few MB of search state, not another net. With
+///   `Threads 1`, the same commands give the same search on an engine running
+///   alongside others as on one running alone. All live engines must use the
+///   same net file contents (a different net is refused while one is shared).
+///   The net is loaded by the first live engine and unloaded when the last
+///   one shuts down; a later `init` reloads it. UCI options reset to defaults
+///   per engine — callers must send any `setoption` state to each engine.
 public final class RecklessEngine: @unchecked Sendable {
 
     // Opaque Rust handle (`const void *` in C, OpaquePointer in Swift).
@@ -366,12 +316,12 @@ public final class RecklessEngine: @unchecked Sendable {
     ///   if the net file in `networkDirectory` is missing or does not match its
     ///   pinned SHA-256 (re-provision it with
     ///   ``RecklessNetworkLoader/ensure(in:progress:)``), if the Rust FFI
-    ///   layer could not start it, if another engine is still live (or still
-    ///   shutting down) after a 5 s wait, or if
-    ///   an earlier failed startup left its engine thread unjoined (which
-    ///   poisons the process's engine slot). Each of these logs a distinct
-    ///   line to stderr; the stub case is a build-configuration problem and no
-    ///   amount of re-provisioning will fix it.
+    ///   layer could not start it (for example, the net file's contents differ
+    ///   from the net already shared by live engines). An engine whose startup
+    ///   hangs is abandoned on its own: it keeps the shared net loaded but
+    ///   does not stop other engines from starting. Each of these logs a
+    ///   distinct line to stderr; the stub case is a build-configuration
+    ///   problem and no amount of re-provisioning will fix it.
     public init?(networkDirectory: URL) {
         // One cached adapter per engine (creating the box spawns no task;
         // the forwarding consumer starts on `output`'s first access).
@@ -412,20 +362,10 @@ public final class RecklessEngine: @unchecked Sendable {
             return nil
         }
 
-        // Wait for any previous engine's shutdown to finish: the native layer
-        // allows one live engine, and rk_create fails if it overlaps one still
-        // being destroyed on another thread. Held until shutdown() has called
-        // rk_destroy, or released below if creation fails.
-        guard RecklessLifetimeGate.shared.acquire(timeout: RecklessLifetimeGate.createTimeout) else {
-            recklessLog(
-                "[RecklessEngine] another engine was still live after "
-                    + "\(Int(RecklessLifetimeGate.createTimeout)) s; not creating a second one"
-            )
-            outputStorage.finish()
-            return nil
-        }
+        // No process-wide gate: the native layer allows several live engines
+        // (Fianchetto-6n4f) and serializes net load/unload itself, so a create
+        // that overlaps another engine's shutdown simply proceeds.
         guard let ref = netFile.path.withCString({ rk_create($0) }) else {
-            RecklessLifetimeGate.shared.release()
             outputStorage.finish()
             return nil
         }
@@ -476,8 +416,6 @@ public final class RecklessEngine: @unchecked Sendable {
         guard !isShutdown else { return }
         isShutdown = true
         rk_destroy(engine)
-        // Only now may another engine be created (see RecklessLifetimeGate).
-        RecklessLifetimeGate.shared.release()
         outputStorage.finish()
     }
 

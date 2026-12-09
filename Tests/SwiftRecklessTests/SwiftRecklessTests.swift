@@ -430,9 +430,9 @@ struct RecklessBackendTests {
 // ─────────────────────────────────────────────────────────────────────────────
 // Suite 2 — Engine smoke (net-guarded; runs by default when the net is staged)
 // ─────────────────────────────────────────────────────────────────────────────
-// Serialized: at most one engine may be live at a time (overlap is rejected at
-// the FFI gate), so the engine tests must never run concurrently. Guarded on
-// the gitignored dev net.
+// Serialized so each test controls exactly which engines overlap (the
+// concurrency tests below create their own overlap on purpose). Guarded on the
+// gitignored dev net.
 
 @Suite("RecklessEngine smoke", .serialized)
 struct RecklessEngineSmokeTests {
@@ -569,9 +569,9 @@ struct RecklessEngineSmokeTests {
         #expect(engine == nil, "an engine started on a net that fails its pinned SHA-256")
     }
 
-    // The restart contract (fork swiftreckless-v0.9.1): a clean shutdown
-    // joins the engine thread, unloads the ~60 MB net, and releases the
-    // process engine slot — so a SECOND full lifetime must work. This is the
+    // The restart contract (fork swiftreckless-v0.9.1): a clean shutdown of
+    // the last engine joins its thread and unloads the ~60 MB net — so a
+    // SECOND full lifetime must work, reloading it. This is the
     // package-level guarantee the host app's background engine shed depends
     // on (shed on background, respawn on demand).
     @Test(
@@ -609,5 +609,167 @@ struct RecklessEngineSmokeTests {
         second.send("go depth 1")
         #expect(await awaitLine(second, timeout: .seconds(30)) { $0.hasPrefix("bestmove") },
                 "restarted engine never produced a bestmove")
+    }
+
+    // ── Several live engines (Fianchetto-6n4f) ───────────────────────────────
+    //
+    // The kit annotates several positions of a game in parallel engines and
+    // promises results byte-identical to serial annotation. That holds only if
+    // a Threads-1 search sees nothing of the other engines: not their output
+    // (a cross-wired sink), not their TT or histories, not a net being
+    // reloaded underneath it. Each search below must equal the same search on
+    // an engine running alone, apart from the wall-clock `time`/`nps` fields.
+
+    private static let concurrentDepth = 11
+    private static let concurrentPositions = [
+        "position startpos moves e2e4 c7c5 g1f3 d7d6",
+        "position fen r1bqkb1r/pppp1ppp/2n2n2/4p3/2B1P3/5N2/PPPP1PPP/RNBQK2R w KQkq - 4 4",
+        "position fen 8/5pk1/6p1/8/3R4/6P1/5PK1/3r4 w - - 0 40",
+    ]
+
+    /// Read lines until one matches `done`; nil on timeout or end of output.
+    private static func lines(from engine: RecklessEngine, timeout: Duration,
+                              until done: @escaping @Sendable (String) -> Bool) async -> [String]? {
+        await withTaskGroup(of: [String]?.self) { group in
+            group.addTask {
+                var collected: [String] = []
+                for await line in engine.cancellationSafeOutput {
+                    collected.append(line)
+                    if done(line) { return collected }
+                }
+                return nil
+            }
+            group.addTask {
+                try? await Task.sleep(for: timeout)
+                return nil
+            }
+            let result = await group.next() ?? nil
+            group.cancelAll()
+            return result
+        }
+    }
+
+    /// Threads 1, Hash 16, ucinewgame, position, then `go depth N`; the
+    /// search's output with `time`/`nps` removed.
+    private static func search(_ engine: RecklessEngine, _ position: String, depth: Int) async -> [String]? {
+        engine.send("setoption name Threads value 1")
+        engine.send("setoption name Hash value 16")
+        engine.newGame()
+        engine.send(position)
+        engine.isReady()
+        guard await lines(from: engine, timeout: .seconds(30), until: { $0 == "readyok" }) != nil else {
+            return nil
+        }
+        engine.go(depth: depth)
+        return await lines(from: engine, timeout: .seconds(120), until: { $0.hasPrefix("bestmove") })?
+            .map { line in
+                var kept: [Substring] = []
+                var tokens = line.split(separator: " ")[...]
+                while let token = tokens.popFirst() {
+                    if token == "time" || token == "nps" { _ = tokens.popFirst(); continue }
+                    kept.append(token)
+                }
+                return kept.joined(separator: " ")
+            }
+    }
+
+    @Test(
+        "three concurrent engines each search exactly as one engine alone",
+        .enabled(
+            if: RecklessEngineSmokeTests.stagedNetDir != nil
+                && !RecklessEngineSmokeTests.isForcedSourceStubBuild,
+            "needs the gitignored dev net staged in rust/networks and a real (non-stub) engine link"
+        )
+    )
+    func concurrentEnginesMatchSoloSearches() async throws {
+        let netDir = try #require(Self.stagedNetDir)
+        let positions = Self.concurrentPositions
+        let depth = Self.concurrentDepth
+
+        var solo: [[String]] = []
+        for position in positions {
+            let engine = try #require(RecklessEngine(networkDirectory: netDir), "solo engine failed to start")
+            let result = try #require(await Self.search(engine, position, depth: depth), "solo search timed out")
+            engine.shutdown()
+            #expect(result.contains { $0.hasPrefix("info depth \(depth) ") })
+            solo.append(result)
+        }
+
+        // Every engine is created before any search starts and shut down only
+        // after all have finished, so all three overlap for the whole search.
+        let engines = try positions.map { _ in
+            try #require(RecklessEngine(networkDirectory: netDir), "a concurrent engine failed to start")
+        }
+        let concurrent = await withTaskGroup(of: (Int, [String]?).self) { group in
+            for (index, engine) in engines.enumerated() {
+                group.addTask { (index, await Self.search(engine, positions[index], depth: depth)) }
+            }
+            var results = [[String]?](repeating: nil, count: positions.count)
+            for await (index, result) in group { results[index] = result }
+            return results
+        }
+        engines.forEach { $0.shutdown() }
+
+        for index in positions.indices {
+            #expect(concurrent[index] == solo[index], "position \(index): concurrent search differs from solo")
+        }
+    }
+
+    @Test(
+        "concurrent engine creation and shutdown leave a live engine's search unchanged",
+        .enabled(
+            if: RecklessEngineSmokeTests.stagedNetDir != nil
+                && !RecklessEngineSmokeTests.isForcedSourceStubBuild,
+            "needs the gitignored dev net staged in rust/networks and a real (non-stub) engine link"
+        )
+    )
+    func createShutdownChurnAlongsideALiveEngine() async throws {
+        let netDir = try #require(Self.stagedNetDir)
+        let position = Self.concurrentPositions[1]
+        let depth = Self.concurrentDepth
+
+        let solo = try #require(RecklessEngine(networkDirectory: netDir))
+        let expected = try #require(await Self.search(solo, position, depth: depth))
+        solo.shutdown()
+
+        let anchor = try #require(RecklessEngine(networkDirectory: netDir))
+        defer { anchor.shutdown() }
+
+        // Churn: engines created and shut down from several threads at once —
+        // immediately, after a short search, or in the middle of a search.
+        let churn = Task.detached {
+            await withTaskGroup(of: Bool.self) { group in
+                for worker in 0..<6 {
+                    group.addTask {
+                        for iteration in 0..<6 {
+                            guard let engine = RecklessEngine(networkDirectory: netDir) else { return false }
+                            switch (worker + iteration) % 3 {
+                            case 0:
+                                break
+                            case 1:
+                                guard await Self.search(engine, Self.concurrentPositions[0], depth: 3) != nil else {
+                                    engine.shutdown()
+                                    return false
+                                }
+                            default:
+                                engine.send("go infinite")
+                                _ = await Self.lines(from: engine, timeout: .seconds(30)) { $0.hasPrefix("info depth 2 ") }
+                            }
+                            engine.shutdown()
+                        }
+                        return true
+                    }
+                }
+                var allStarted = true
+                for await ok in group { allStarted = allStarted && ok }
+                return allStarted
+            }
+        }
+
+        for _ in 0..<2 {
+            #expect(await Self.search(anchor, position, depth: depth) == expected,
+                    "live engine's search changed while other engines came and went")
+        }
+        #expect(await churn.value, "an engine failed to start or search during churn")
     }
 }

@@ -198,6 +198,6 @@ engine.shutdown() // joins the Rust thread, frees state, and finishes output
 // Releasing the reference also triggers deinit-based teardown if omitted.
 ```
 
-Only one engine may be live at a time. After `shutdown()` returns, a new
-`RecklessEngine` may be created in the same process; the pinned fork supports
-restartable sequential lifetimes.
+Several engines may be live at once; they share one read-only copy of the NNUE
+net. After the last engine's `shutdown()` the net is unloaded, and a new
+`RecklessEngine` reloads it.
