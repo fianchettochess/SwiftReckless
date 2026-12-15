@@ -159,8 +159,9 @@ fn lock_net_registry() -> std::sync::MutexGuard<'static, NetRegistry> {
 }
 
 /// A cheap, non-cryptographic content fingerprint. The Swift layer already
-/// verifies the pinned SHA-256 before every create; this only has to tell two
-/// different nets apart within one process.
+/// checks the net before every create (its pinned SHA-256, or only its size
+/// for a net inside a code-signed bundle); this only has to tell two different
+/// nets apart within one process.
 fn net_fingerprint(bytes: &[u8]) -> u64 {
     let mut hash: u64 = 0x9E37_79B9_7F4A_7C15 ^ bytes.len() as u64;
     let mut chunks = bytes.chunks_exact(8);
@@ -172,6 +173,102 @@ fn net_fingerprint(bytes: &[u8]) -> u64 {
         hash = (hash ^ byte as u64).wrapping_mul(0x0000_0100_0000_01B3);
     }
     hash
+}
+
+/// The net file's bytes for the duration of one load: a read-only private
+/// mapping on unix, an owned buffer elsewhere.
+///
+/// `std::fs::read` held a second, dirty ~60 MB heap copy alive while
+/// `load_network` made the copy it keeps, so a cold create peaked at twice the
+/// net in memory footprint. A mapping's pages are clean and file-backed: the
+/// kernel can drop them under pressure and they do not count towards the
+/// footprint jetsam judges, and the mapping is released as soon as the load
+/// returns. They still appear in resident-set size while mapped.
+///
+/// Limitation: a file truncated by another process while it is mapped makes
+/// the next read of a vanished page raise SIGBUS. Nets live in the app bundle
+/// or a directory only `RecklessNetworkLoader.ensure` writes (by atomic
+/// rename, which leaves a mapped old inode intact), so this is documented
+/// rather than guarded.
+enum NetBytes {
+    #[cfg(unix)]
+    Mapped { ptr: *mut c_void, len: usize },
+    Owned(Vec<u8>),
+}
+
+impl NetBytes {
+    #[cfg(unix)]
+    fn open(path: &str) -> Result<NetBytes, String> {
+        use std::os::unix::io::AsRawFd;
+        let file = std::fs::File::open(path)
+            .map_err(|e| format!("failed to open net file '{path}': {e}"))?;
+        let len = file
+            .metadata()
+            .map_err(|e| format!("failed to stat net file '{path}': {e}"))?
+            .len();
+        let len = usize::try_from(len)
+            .map_err(|_| format!("net file '{path}' is too large to map"))?;
+        if len == 0 {
+            // mmap rejects zero lengths; load_network rejects the size anyway.
+            return Ok(NetBytes::Owned(Vec::new()));
+        }
+        // SAFETY: a fresh read-only private mapping of an open file; the fd
+        // may be closed once mmap returns (the mapping keeps the file alive).
+        let ptr = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                len,
+                libc::PROT_READ,
+                libc::MAP_PRIVATE,
+                file.as_raw_fd(),
+                0,
+            )
+        };
+        if ptr == libc::MAP_FAILED {
+            return Err(format!(
+                "failed to map net file '{path}': {}",
+                io::Error::last_os_error()
+            ));
+        }
+        // Advisory only: both passes (fingerprint, then copy) are sequential.
+        // SAFETY: `ptr`/`len` are the live mapping just created above and
+        // checked against MAP_FAILED; madvise only hints the kernel, and its
+        // result is deliberately ignored because failure is harmless.
+        unsafe { libc::madvise(ptr, len, libc::MADV_SEQUENTIAL) };
+        Ok(NetBytes::Mapped { ptr, len })
+    }
+
+    #[cfg(not(unix))]
+    fn open(path: &str) -> Result<NetBytes, String> {
+        std::fs::read(path)
+            .map(NetBytes::Owned)
+            .map_err(|e| format!("failed to read net file '{path}': {e}"))
+    }
+}
+
+impl std::ops::Deref for NetBytes {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        match self {
+            #[cfg(unix)]
+            // SAFETY: the mapping is live and read-only until drop.
+            NetBytes::Mapped { ptr, len } => unsafe {
+                std::slice::from_raw_parts(*ptr as *const u8, *len)
+            },
+            NetBytes::Owned(bytes) => bytes,
+        }
+    }
+}
+
+impl Drop for NetBytes {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        if let NetBytes::Mapped { ptr, len } = *self {
+            // SAFETY: unmapping the mapping created in `open`; no slice into
+            // it outlives `self`.
+            unsafe { libc::munmap(ptr, len) };
+        }
+    }
 }
 
 /// One engine's reference on the shared net. Dropping the last one unloads
@@ -224,10 +321,11 @@ impl NetLease {
             }
         }
 
-        // Read and fingerprint the ~60 MB file OUTSIDE the registry lock, so a
-        // slow disk never stalls other creates or a destroy's unload.
-        let bytes =
-            std::fs::read(path).map_err(|e| format!("failed to read net file '{path}': {e}"))?;
+        // Map and fingerprint the ~60 MB file OUTSIDE the registry lock, so a
+        // slow disk never stalls other creates or a destroy's unload. Mapping
+        // rather than reading means the only anonymous (dirty) copy of the net
+        // is the one load_network installs (Fianchetto-49suh).
+        let bytes = NetBytes::open(path)?;
         let fingerprint = net_fingerprint(&bytes);
 
         // Commit under the lock. Two creates may both have read; whichever
@@ -251,7 +349,7 @@ impl NetLease {
         }
 
         eprintln!("[creckless] rk_ffi_create: loading NNUE net from {path}");
-        // Installing (a 60 MB copy) stays under the lock so it is ordered
+        // Installing (the one 60 MB anonymous copy) stays under the lock so it is ordered
         // against the last lease's unload.
         match reckless::nnue::load_network(&bytes) {
             Ok(()) => {}
@@ -375,6 +473,24 @@ where
     spawn(builder, thread_main)
 }
 
+/// On Apple platforms, drop the calling (engine/UCI) thread to
+/// QOS_CLASS_UTILITY before the engine starts. Only this thread is affected:
+/// on Darwin a new pthread starts at the default QoS rather than inheriting
+/// its creator's, so the search worker pool and listener threads (created by
+/// the pinned engine with plain pthread attributes) stay at default QoS until
+/// the fork patch (.lane-scratch/reckless-fork-92xcy-inherit-qos.patch) lands
+/// (Fianchetto-92xcy). Mirrors SwiftStockfish's StockfishBridge.cpp, whose
+/// Instruments trace showed Microhangs when search workers ran above utility
+/// and starved main-thread SwiftUI commits. A no-op elsewhere.
+fn run_at_engine_qos() {
+    #[cfg(target_vendor = "apple")]
+    // SAFETY: changes only the calling thread's own QoS; failure (an
+    // out-of-range class, impossible here) leaves the inherited QoS.
+    unsafe {
+        libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_UTILITY, 0);
+    }
+}
+
 fn spawn_engine_thread<F>(thread_main: F) -> io::Result<thread::JoinHandle<()>>
 where
     F: FnOnce() + Send + 'static,
@@ -445,20 +561,33 @@ pub unsafe extern "C" fn rk_ffi_create(network_path: *const c_char) -> *mut c_vo
     // startup/teardown race that could hang the join. A private isready probe
     // gives us an unambiguous "message loop is live" handshake.
     let (startup_ready_tx, startup_ready_rx) = std::sync::mpsc::channel::<()>();
+    let startup_probe_pending = std::sync::atomic::AtomicBool::new(true);
 
     // ── 3. Spawn engine thread ────────────────────────────────────────────────
     // reckless::run_io blocks until "quit" or channel close.
     // The output closure captures shared_cb_engine and fires for every UCI line.
     let engine_handle = match spawn_engine_thread(move || {
+        // Lowers only this engine (UCI) thread to utility, before run_io.
+        // Worker and listener threads start at default QoS on Darwin until the
+        // fork patch lands (Fianchetto-92xcy).
+        run_at_engine_qos();
         let completed_without_panic = run_engine_contained(|| {
             reckless::run_io(
                 VecDeque::new(),
                 rx,
                 Box::new(move |line: &str| {
-                    if line == "readyok" {
-                        // The receiver is dropped after create completes. Later
-                        // client isready replies simply make this send fail.
+                    if line == "readyok"
+                        && startup_probe_pending.swap(false, std::sync::atomic::Ordering::AcqRel)
+                    {
+                        // The private startup probe's answer is the engine's
+                        // first readyok (isready is the first command it
+                        // receives). Consume it here: create returns as soon
+                        // as this send lands, and the host installs its
+                        // callback right after, so forwarding it would race
+                        // a stray readyok into the client's output, where it
+                        // can satisfy the client's own isready barrier early.
                         let _ = startup_ready_tx.send(());
+                        return;
                     }
                     let cb_guard = shared_cb_engine.lock().unwrap();
                     if let Some(cb) = cb_guard.callback {

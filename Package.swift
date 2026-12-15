@@ -371,12 +371,9 @@ let package = Package(
             type: .static,
             targets: ["SwiftReckless"]
         ),
-        // Low-level C bridge for consumers that want raw UCI access.
-        .library(
-            name: "CReckless",
-            type: .static,
-            targets: ["CReckless"]
-        ),
+        // No CReckless product (Fianchetto-c6ulr): the C bridge is an
+        // implementation detail of SwiftReckless, and no consumer imported it.
+        // Raw UCI access is RecklessEngine.send(_:) / .output.
     ],
     dependencies: cryptoPackageDependencies,
     targets: engineTargets + [

@@ -119,10 +119,10 @@ err("engine created")
 let buf = LineBuffer()
 let collectSema = DispatchSemaphore(value: 0)
 
-// Keep one cancellation-safe consumer for the engine's full lifetime.
+// Keep one consumer for the engine's full lifetime.
 // Drive the async world from a detached Task inside a RunLoop.
 let collectTask = Task.detached {
-    for await line in engine.cancellationSafeOutput {
+    for await line in engine.output {
         buf.append(line)
         writeErr("[engine] \(line)\n")
     }

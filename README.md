@@ -111,7 +111,7 @@ SwiftReckless/
 |---|---|---|
 | Rust crate | `creckless` (`crate-type = ["staticlib", "rlib"]`) | Runs Reckless's UCI loop on a background thread; exposes four `extern "C"` symbols |
 | C shim | `CReckless` | `RecklessBridge.c` forwards `rk_*` → `rk_ffi_*`; `RecklessHostStubs.c` supplies no-op `rk_ffi_*` on non-Android hosts (source arm); the public C header is the Swift module |
-| Swift | `SwiftReckless` | `RecklessEngine` and `RecklessNetworkLoader`; cancellation-safe `RecklessOutput` with an `AsyncStream` compatibility adapter |
+| Swift | `SwiftReckless` | `RecklessEngine` (the `UCIEngine` surface — `send(_:)`, one `AsyncStream<String>` `output`, `uci()`/`isReady()`/`quit()` — plus `shutdown()`) and `RecklessNetworkLoader` |
 
 ## C FFI ABI
 
@@ -367,10 +367,9 @@ surrounding Skip/native build emits a `.so`, package that final shared library.
 
 The Skip/SkipFuse bridge pattern (`/* SKIP @bridge */` and SwiftJNI `callStatic`)
 used by the consuming application applies unchanged. Generic consumers
-can use the Stockfish-compatible `send(_:)` / `output` surface, but must retain
-one long-lived `output` subscription. Concrete consumers that cancel and restart
-reads on the same process-lifetime engine must use `cancellationSafeOutput`;
-canceling one of its waiters does not finish output for later searches.
+use the Stockfish-compatible `send(_:)` / `output` surface and should keep one
+long-lived `output` reader per engine: cancelling a task suspended in the
+stream's `next()` finishes the stream for good.
 
 ### Linux and Windows (desktop)
 
@@ -474,9 +473,16 @@ Runtime strategy (the same as Stockfish networks in
   Linux, and Android (CryptoKit on Apple; the package's own `SHA256` elsewhere).
 - On Android, the same loader runs (Foundation and URLSession via swift-corelibs-foundation).
 - The downloaded path is passed to `RecklessEngine(networkDirectory:)` →
-  `rk_create(network_path)`, which loads it at runtime. When Reckless upgrades its network,
-  update `RecklessNetworkLoader.network` (`filename`, `sha256`, and `downloadURL`) — no Rust
-  rebuild is needed because the network is not baked into the crate.
+  `rk_create(network_path)`, which maps it and installs one copy at runtime. When Reckless
+  upgrades its network, update `RecklessNetworkLoader.network` (`filename`, `sha256`,
+  `byteCount` and `downloadURL`) — no Rust rebuild is needed because the network is not
+  baked into the crate.
+- `RecklessEngine(networkDirectory:)` re-checks the full SHA-256 before every create
+  (memoized per path, size and modification date within a process). An app that ships
+  the net **inside its code-signed bundle** can pass
+  `networkVerification: .trustedSignedBundle`, which checks only presence and the pinned
+  byte size and skips the hash; use it for nothing else (downloaded nets keep `.full`, the
+  default).
 
 ## Toolchain prerequisites
 
@@ -506,18 +512,15 @@ cargo test --manifest-path rust/Cargo.toml --locked --all-targets
 cargo run --manifest-path rust/Cargo.toml --locked --example terminal_guard
 ```
 
-`Tests/SwiftRecklessTests` has four [swift-testing](https://github.com/apple/swift-testing) suites:
+`Tests/SwiftRecklessTests` has three [swift-testing](https://github.com/apple/swift-testing) suites:
 
 1. **`RecklessNetworkLoader offline tests`** — always runs. Pinned `v54` net spec,
    full-SHA-256 verification (including a same-prefix/wrong-tail regression), the
    SHA-prefix/filename encoding, nil-init without the net, and the prune sweep
    (orphaned `.part` staging files and stale networks).
-2. **`Reckless output cancellation`** — the `RecklessOutput` channel:
-   pre-subscription buffering, per-waiter cancellation, iterator reuse, and the
-   single-forwarding-consumer `output` regression.
-3. **`RecklessNetworkLoader cancellation (hermetic)`** — download, cancellation,
+2. **`RecklessNetworkLoader cancellation (hermetic)`** — download, cancellation,
    and staging-file lifecycle via the injected `Transport` seam (no network).
-4. **`RecklessEngine smoke`** — a real `uci → uciok / isready → readyok / go → bestmove`
+3. **`RecklessEngine smoke`** — a real `uci → uciok / isready → readyok / go → bestmove`
    handshake against the live engine. It is **guarded on the staged net** at
    `rust/networks/`: present → the handshake runs; absent → a recorded skip
    (visible in the test log, never a silent pass). It also skips on the

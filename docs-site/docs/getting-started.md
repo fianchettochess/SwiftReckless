@@ -53,48 +53,44 @@ guard let engine = RecklessEngine(networkDirectory: netDir) else {
 }
 ```
 
-!!! warning "One live engine per process"
-    The Rust engine owns process-global state, so SwiftReckless rejects an
-    overlapping engine with a `nil` initializer result. Pinned fork tag
-    `swiftreckless-v0.9.1` makes initialization and teardown restart-safe:
-    after a clean `shutdown()`, a later engine lifetime may start normally.
+!!! note "Several engines may be live at once"
+    Each engine has its own search threads, hash table and output; they share
+    one read-only copy of the NNUE net. After a clean `shutdown()` of the last
+    engine the net is unloaded, and a later engine reloads it.
 
 ## 3. Read output and send commands
 
-`engine.cancellationSafeOutput` is a cancellation-safe channel of UCI lines,
-delivered in order, with no trailing newline. Breaking out of one `for await` loop
-leaves the channel reusable for later reads — which is exactly what the sequential
-steps below rely on. Output is buffered, so it is safe to send a command first and
-start reading afterwards.
+`engine.output` is an `AsyncStream<String>` of UCI lines, delivered in order, with
+no trailing newline. It is buffered, so it is safe to send a command first and
+start reading afterwards, and leaving a `for await` loop early keeps the
+remaining lines for the next loop — which the sequential steps below rely on.
 
 ```swift
 engine.uci()   // sends "uci"; engine replies with id/option lines then "uciok"
 
-for await line in engine.cancellationSafeOutput {
+for await line in engine.output {
     print("engine>", line)
     if line == "uciok"   { engine.isReady() }
     if line == "readyok" { break }   // engine is ready; proceed below
 }
 ```
 
-!!! warning "`output` is single-consumer — pick one surface per engine"
-    `engine.output` (an `AsyncStream<String>`) is a compatibility shim for the
-    shared `UCIEngine` protocol. It is single-consumer and non-restartable:
-    breaking out of its loop ends it permanently, and even a first access starts a
-    forwarding consumer that competes with `cancellationSafeOutput` for lines. Use
-    `cancellationSafeOutput` for stop-and-resume reads like the ones on this page,
-    and never consume both surfaces on one engine.
+!!! warning "Never cancel a pending read"
+    Like any `AsyncStream`, `output` is single-consumer, and cancelling a task
+    while it waits in `next()` finishes the stream for good. Do not race reads
+    against a timeout by cancelling them; long-lived consumers keep one reader
+    task for the engine's whole lifetime and buffer lines themselves.
 
 ## 4. Run a search
 
-Once `readyok` is received, set a position and start a search. The engine emits
-`info` lines with search progress, then a final `bestmove` line.
+Once `readyok` is received, set a position and start a search with plain UCI.
+The engine emits `info` lines with search progress, then a final `bestmove` line.
 
 ```swift
-engine.setPosition(fen: "startpos")
-engine.go(depth: 20)
+engine.send("position startpos")
+engine.send("go depth 20")
 
-for await line in engine.cancellationSafeOutput {
+for await line in engine.output {
     if line.hasPrefix("bestmove ") {
         let move = line.split(separator: " ").dropFirst().first.map(String.init)
         print("Best move:", move ?? "none")
@@ -132,11 +128,11 @@ import SwiftReckless
 
         // 3. Handshake then search.
         engine.uci()
-        for await line in engine.cancellationSafeOutput {
+        for await line in engine.output {
             if line == "uciok"   { engine.isReady() }
             if line == "readyok" {
-                engine.setPosition(fen: "startpos")
-                engine.go(depth: 18)
+                engine.send("position startpos")
+                engine.send("go depth 18")
             }
             if line.hasPrefix("bestmove ") {
                 print(line)
@@ -152,24 +148,15 @@ import SwiftReckless
 
 ```swift
 public final class RecklessEngine: @unchecked Sendable {
-    public init?(networkDirectory: URL)
-    /// Cancellation-safe, process-lifetime UCI output. Prefer this surface for
-    /// any consumer that stops and restarts reads.
-    public var cancellationSafeOutput: RecklessOutput { get }
-    /// Compatibility shim for the shared `UCIEngine` protocol; single-consumer
-    /// and non-restartable. Mutually exclusive with `cancellationSafeOutput` —
-    /// pick one surface per engine.
-    public var output: AsyncStream<String> { get }
+    public init?(networkDirectory: URL,
+                 networkVerification: RecklessNetworkVerification = .full)
+    /// Ordered UCI output; single-consumer, finishes on shutdown.
+    public let output: AsyncStream<String>
     public func send(_ command: String)
     public func uci()
     public func isReady()
-    public func newGame()
     public func quit()
-    public func setPosition(fen: String = "startpos", moves: [String] = [])
-    public func goInfinite()
-    public func go(depth: Int)
-    public func go(wtime: Int, btime: Int, winc: Int = 0, binc: Int = 0)
-    public func stop()
+    public func shutdown()
 }
 ```
 
