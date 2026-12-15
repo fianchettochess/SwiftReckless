@@ -72,14 +72,19 @@ SwiftReckless/
 │   │   └── RecklessHostStubs.c        # No-op rk_ffi_* for non-Android hosts (source arm)
 │   ├── SwiftReckless/
 │   │   ├── RecklessEngine.swift        # Public Swift API — mirrors StockfishEngine
-│   │   └── RecklessNetworkLoader.swift # Downloads v54-5478683c.nnue at runtime
+│   │   ├── RecklessNetworkLoader.swift # The v54-5478683c.nnue spec and preflight check
+│   │   └── RecklessNetworkVerification.swift # ENGINE TWIN: digest, verified-net memo, verification modes
+│   ├── SwiftRecklessNetworkDownload/   # OPT-IN product: runtime download (the only URLSession user)
+│   │   ├── RecklessNetworkDownload.swift        # ENGINE TWIN: prune / stage / verify / install
+│   │   └── RecklessNetworkLoader+Download.swift # ensure(in:progress:): Reckless's net, URL and errors
 │   └── reckless-smoke/
 │       └── main.swift                  # End-to-end UCI smoke executable (`swift run reckless-smoke`)
 ├── Tests/
 │   ├── RemoteConsumer/                  # SemVer-tagged remote-dependency CI fixture
 │   └── SwiftRecklessTests/
 │       ├── SwiftRecklessTests.swift    # Offline loader, output cancellation, and net-guarded live engine smoke
-│       ├── RecklessNetworkLoaderCancellationTests.swift  # hermetic Transport-seam download/cancellation suite
+│       ├── RecklessNetworkDownloadTests.swift      # ENGINE TWIN: hermetic provisioner + cancellation suite
+│       ├── RecklessNetworkVerificationTests.swift  # ENGINE TWIN: digest, memo and verification modes
 │       └── TransportSpy.swift
 ├── rust/                              # Rust FFI crate (creckless)
 │   ├── Cargo.toml                      # [lib] staticlib and rlib; Reckless = maintained-fork Git dependency
@@ -111,7 +116,7 @@ SwiftReckless/
 |---|---|---|
 | Rust crate | `creckless` (`crate-type = ["staticlib", "rlib"]`) | Runs Reckless's UCI loop on a background thread; exposes four `extern "C"` symbols |
 | C shim | `CReckless` | `RecklessBridge.c` forwards `rk_*` → `rk_ffi_*`; `RecklessHostStubs.c` supplies no-op `rk_ffi_*` on non-Android hosts (source arm); the public C header is the Swift module |
-| Swift | `SwiftReckless` | `RecklessEngine` (the `UCIEngine` surface — `send(_:)`, one `AsyncStream<String>` `output`, `uci()`/`isReady()`/`quit()` — plus `shutdown()`) and `RecklessNetworkLoader` |
+| Swift | `SwiftReckless` | `RecklessEngine` (the `UCIEngine` surface — `send(_:)`, one `AsyncStream<String>` `output`, `uci()`/`isReady()`/`quit()` — plus `shutdown()`) and `RecklessNetworkLoader` (net check); opt-in `SwiftRecklessNetworkDownload` adds `ensure(in:progress:)` |
 
 ## C FFI ABI
 
@@ -444,7 +449,7 @@ the engine changes), so a checkout with no archive links stubs and says so.
 | Protocol | UCI (`run_io` implements the message loop) |
 | `crate-type` | The pinned upstream Reckless version is **binary-only** and defines no library target or FFI. The maintained fork adds a `[lib]` (`rlib`). The C-linkable `staticlib` comes from the wrapper crate `creckless` (`["staticlib", "rlib"]`). Neither crate defines a `cdylib`. |
 | NNUE | `v54-5478683c.nnue`, loaded at **runtime** from the `network_path` passed to `rk_create` (the fork removed upstream's compile-time `include_bytes!` embed) |
-| Weight provisioning | Downloaded by `RecklessNetworkLoader` on first launch to a caller-chosen directory; the runtime path is handed to `rk_create`. The network is never baked into the binary. |
+| Weight provisioning | Bundled by the app, or downloaded by `RecklessNetworkLoader.ensure` (opt-in `SwiftRecklessNetworkDownload` product) to a caller-chosen directory; the runtime path is handed to `rk_create`. The network is never baked into the binary. |
 | Effective dependencies | With `default-features = false`, transitively just `libc`. `cc`/`bindgen` are optional build-deps behind the disabled `syzygy` feature. |
 
 **Licensing.** SwiftReckless is distributed under the **GNU Affero General Public
@@ -466,7 +471,8 @@ Fianchetto repository (`.gitignore` excludes `*.nnue` and `networks/`).
 Runtime strategy (the same as Stockfish networks in
 [SwiftStockfish](https://github.com/fianchettochess/SwiftStockfish)):
 
-- `RecklessNetworkLoader().ensure(in:)` downloads from the
+- `RecklessNetworkLoader().ensure(in:)`, from the opt-in
+  `SwiftRecklessNetworkDownload` product, downloads from the
   [RecklessNetworks](https://github.com/codedeliveryservice/RecklessNetworks/releases/tag/networks)
   release page on first launch (~60 MB).
 - The complete pinned SHA-256 digest is verified after download on Apple,
@@ -512,14 +518,17 @@ cargo test --manifest-path rust/Cargo.toml --locked --all-targets
 cargo run --manifest-path rust/Cargo.toml --locked --example terminal_guard
 ```
 
-`Tests/SwiftRecklessTests` has three [swift-testing](https://github.com/apple/swift-testing) suites:
+`Tests/SwiftRecklessTests` has these [swift-testing](https://github.com/apple/swift-testing) suites:
 
 1. **`RecklessNetworkLoader offline tests`** — always runs. Pinned `v54` net spec,
    full-SHA-256 verification (including a same-prefix/wrong-tail regression), the
    SHA-prefix/filename encoding, nil-init without the net, and the prune sweep
    (orphaned `.part` staging files and stale networks).
-2. **`RecklessNetworkLoader cancellation (hermetic)`** — download, cancellation,
-   and staging-file lifecycle via the injected `Transport` seam (no network).
+2. **`Net provisioning (engine twin, hermetic)`** and **`Net verification
+   (engine twin)`** — the provisioner (download, fallback, cancellation, staging
+   lifecycle, pruning) via an injected transport (no network), and the digest,
+   memo and verification modes. Byte-identical to SwiftStockfish's after name
+   normalisation (`Tools/check-engine-twins.py`).
 3. **`RecklessEngine smoke`** — a real `uci → uciok / isready → readyok / go → bestmove`
    handshake against the live engine. It is **guarded on the staged net** at
    `rust/networks/`: present → the handshake runs; absent → a recorded skip

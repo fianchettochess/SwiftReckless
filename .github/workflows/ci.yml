@@ -43,6 +43,21 @@ jobs:
       - name: Notices name the fork pin and the real dependencies
         run: python3 Tools/check-third-party-notices.py
 
+  # The NNUE hashing, net check and download provisioner are maintained as
+  # twins of SwiftStockfish's copies (Fianchetto-ln54a): byte-identical after name
+  # normalisation, compared against the shared snapshot in Tools/engine-twins/.
+  # The same script fails if the engine module imports networking, which
+  # belongs in the opt-in SwiftRecklessNetworkDownload product only.
+  engine-twins:
+    name: SwiftReckless — engine twins match the shared snapshot
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout SwiftReckless
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Twin files are unchanged after name normalisation
+        run: python3 Tools/check-engine-twins.py
+
   rust:
     name: SwiftReckless — Rust FFI tests
     runs-on: ubuntu-latest

@@ -29,8 +29,12 @@
 //                       report which of the two a build actually got.
 //
 //   SwiftReckless      — Swift-facing API: `RecklessEngine` (mirrors
-//                       `StockfishEngine`), `RecklessNetworkLoader` (fetches
-//                       the NNUE net at runtime, never committed to the repo).
+//                       `StockfishEngine`), `RecklessNetworkLoader` (checks
+//                       the NNUE net, which is never committed to the repo).
+//
+//   SwiftRecklessNetworkDownload — OPT-IN: `RecklessNetworkLoader.ensure`,
+//                       which downloads the net at runtime. The only target
+//                       that imports URLSession.
 //
 //   SwiftRecklessTests — offline loader unit tests + a net-guarded live engine smoke.
 //
@@ -170,9 +174,10 @@ if useBinaryEngine {
     engineTargets = [
         .binaryTarget(
             name: "RecklessFFI",
-            // COMMITTED to main (10 slices, ~150 MB, plain git — see the header
-            // note); rebuilt on-demand by Tools/build-xcframework.sh only when
-            // the Rust engine changes. The XCFramework carries the full Apple
+            // NOT committed (gitignored; see the header note): built locally by
+            // Tools/build-xcframework.sh, and by the Release workflow, whose
+            // tagged manifest replaces this `path:` with `url:` + `checksum:`.
+            // The XCFramework carries the full Apple
             // gamut (10 slices): iOS, iOS-sim, macOS, Mac Catalyst, tvOS
             // (+sim), watchOS (+sim), visionOS (+sim). tvOS/watchOS/visionOS
             // are Rust Tier-3, built with a nightly toolchain + `-Z build-std`.
@@ -371,6 +376,16 @@ let package = Package(
             type: .static,
             targets: ["SwiftReckless"]
         ),
+        // OPT-IN runtime download of the NNUE net:
+        // `RecklessNetworkLoader.ensure(in:progress:)`. A separate product so
+        // the engine module never imports URLSession (FoundationNetworking on
+        // Linux, Windows and Android): apps that bundle or supply their net
+        // link no networking code at all. Fianchetto bundles its net.
+        .library(
+            name: "SwiftRecklessNetworkDownload",
+            type: .static,
+            targets: ["SwiftRecklessNetworkDownload"]
+        ),
         // No CReckless product (Fianchetto-c6ulr): the C bridge is an
         // implementation detail of SwiftReckless, and no consumer imported it.
         // Raw UCI access is RecklessEngine.send(_:) / .output.
@@ -382,6 +397,12 @@ let package = Package(
             name: "SwiftReckless",
             dependencies: ["CReckless", "CRecklessNetworkHash"] + cryptoTargetDependencies,
             path: "Sources/SwiftReckless"
+        ),
+        // The opt-in download product (see `products`). Depends on the engine
+        // module for the net spec, the digest check and the verified-net memo.
+        .target(
+            name: "SwiftRecklessNetworkDownload",
+            dependencies: ["SwiftReckless"]
         ),
         // End-to-end smoke: drives uci → uciok and optionally go depth 1 →
         // bestmove. A convenience CLI entry point that exercises the live engine
@@ -418,7 +439,7 @@ let package = Package(
         ),
         .testTarget(
             name: "SwiftRecklessTests",
-            dependencies: ["SwiftReckless"],
+            dependencies: ["SwiftReckless", "SwiftRecklessNetworkDownload"],
             path: "Tests/SwiftRecklessTests"
         ),
     ]

@@ -14,7 +14,8 @@
 //
 //  NNUE NOTE: Reckless requires the network file `v54-5478683c.nnue` to exist
 //  in `networkDirectory` before calling `init(networkDirectory:)`.  Use
-//  `RecklessNetworkLoader.ensure(in:)` to provision the net first.  The Rust
+//  `RecklessNetworkLoader.ensure(in:)` (opt-in SwiftRecklessNetworkDownload
+//  module) or bundle it to provision the net first.  The Rust
 //  FFI reads the net at runtime (`rk_ffi_create` receives the full path).
 //  `init` first checks the net's complete pinned SHA-256 (memoized per path,
 //  size and modification date) and returns nil if it is missing or damaged;
@@ -50,7 +51,8 @@ private func recklessLog(_ message: String) {
 ///   exists in `networkDirectory` BEFORE creating the engine (the file
 ///   `v54-5478683c.nnue` must be present there and match its pinned SHA-256).
 ///   A missing or damaged net makes `init` return `nil`.  Run
-///   ``RecklessNetworkLoader/ensure(in:progress:)`` first.
+///   `RecklessNetworkLoader.ensure(in:progress:)` (from the opt-in
+///   `SwiftRecklessNetworkDownload` module) first, or bundle the net.
 ///
 /// - Important: Several engines may be alive at once. Each is independent —
 ///   own search thread(s), transposition table (`Hash`), options and output —
@@ -97,7 +99,8 @@ public final class RecklessEngine: @unchecked Sendable {
     ///
     /// - Parameter networkDirectory: A directory that already contains
     ///   `v54-5478683c.nnue` (the required NNUE net).  Use
-    ///   ``RecklessNetworkLoader/ensure(in:progress:)`` to provision it.
+    ///   `RecklessNetworkLoader.ensure(in:progress:)` (opt-in
+    ///   `SwiftRecklessNetworkDownload` module) to provision it, or bundle it.
     /// - Parameter networkVerification: ``RecklessNetworkVerification/full``
     ///   (the default) hashes the net; ``RecklessNetworkVerification/trustedSignedBundle``
     ///   checks only presence and byte size and is ONLY for nets inside a
@@ -108,7 +111,7 @@ public final class RecklessEngine: @unchecked Sendable {
     ///   if the net file in `networkDirectory` is missing or does not match its
     ///   pinned SHA-256 (or, under `.trustedSignedBundle`, its pinned size;
     ///   re-provision it with
-    ///   ``RecklessNetworkLoader/ensure(in:progress:)``), if the Rust FFI
+    ///   `RecklessNetworkLoader.ensure(in:progress:)`), if the Rust FFI
     ///   layer could not start it (for example, the net file's contents differ
     ///   from the net already shared by live engines). An engine whose startup
     ///   hangs is abandoned on its own: it keeps the shared net loaded but

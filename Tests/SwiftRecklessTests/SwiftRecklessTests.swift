@@ -8,6 +8,7 @@ import FoundationNetworking
 // mirrors the loader's seam. swift-crypto was dropped from this package (see
 // Package.swift); importing `Crypto` here is what broke the non-Apple build.
 @testable import SwiftReckless
+@testable import SwiftRecklessNetworkDownload
 // Imported directly so the backend test can compare the Swift report against
 // the C bridge's own answer rather than against itself.
 import CReckless
@@ -41,6 +42,13 @@ private struct SyntheticNet {
     func remove() { try? FileManager.default.removeItem(at: directory) }
 }
 
+/// A transport for tests whose net is present and valid: any call is a
+/// failure, and nothing can reach the real network.
+private let offlineTransport: RecklessNetworkTransport = { url, _ in
+    Issue.record("unexpected download of \(url)")
+    throw URLError(.notConnectedToInternet)
+}
+
 @Suite("RecklessNetworkLoader offline tests")
 struct NetworkLoaderTests {
 
@@ -72,13 +80,12 @@ struct NetworkLoaderTests {
     }
 
     // ensure() stages downloads at a hidden `.<net>.<UUID>.part` in the net
-    // directory; in-process cleanup is only the `defer` in ensure(), so a
-    // crash/kill during the verify/install window (hashing the ~20-45 MB net)
-    // orphans the file forever unless a pruning sweep reclaims it. The sweep
-    // mirrors SwiftStockfish's pruneStaleNetworks (see the intentional-mirror
-    // note in both loaders). Hermetic: the injected synthetic net is
-    // present+valid (its full SHA-256 matches the fixture bytes), so ensure()
-    // never reaches its download path.
+    // directory; in-process cleanup is only a `defer`, so a crash/kill during
+    // the verify/install window orphans the file forever unless a pruning
+    // sweep reclaims it. The sweep itself is the engine twin (gated by
+    // RecklessNetworkDownloadTests); this gates the Reckless data it is given:
+    // the `v…-….nnue` name shape. Hermetic: the injected synthetic net is
+    // present+valid, so ensure() never reaches its download path.
     @Test("ensure prunes orphaned .part staging files and stale nets, keeps the valid net and bystanders")
     func prunesOrphanedStagingAndStaleNets() async throws {
         let dir = FileManager.default.temporaryDirectory
@@ -118,7 +125,8 @@ struct NetworkLoaderTests {
         try Data("keep me".utf8).write(to: hiddenBystander)
         try Data("keep me too".utf8).write(to: notes)
 
-        let installed = try await RecklessNetworkLoader(network: net).ensure(in: dir)
+        let installed = try await RecklessNetworkLoader(network: net)
+            .ensure(in: dir, progress: nil, transport: offlineTransport)
 
         #expect(installed == validURL)
         #expect(fm.fileExists(atPath: validURL.path), "the valid net must be kept")
@@ -202,49 +210,14 @@ struct NetworkLoaderTests {
         try FileManager.default.removeItem(at: fixture.file)
         let content = fixture.content
         let memo = RecklessVerifiedNetworkMemo()
-        let loader = RecklessNetworkLoader(
-            network: fixture.net,
-            transport: { url, staging in
-                try content.write(to: staging)
-                return HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!
-            },
-            memo: memo
-        )
+        let loader = RecklessNetworkLoader(network: fixture.net, memo: memo)
 
-        _ = try await loader.ensure(in: fixture.directory)
+        _ = try await loader.ensure(in: fixture.directory, progress: nil, transport: { url, staging in
+            try content.write(to: staging)
+            return HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!
+        })
         #expect(loader.requiredNetworkSatisfied(in: fixture.directory))
         #expect(memo.hashCount == 0, "the installed net was hashed \(memo.hashCount) more time(s)")
-    }
-
-    /// GATES: a match is remembered only for the file state that was hashed.
-    /// HOW IT COULD BREAK: the post-hash re-stat is "simplified" away, so a
-    /// file rewritten while it was being read is remembered as verified.
-    /// WHAT THE USER WOULD LOSE: the damaged-net refusal, for that process.
-    @Test("a file that changes while it is hashed is not remembered")
-    func fileChangedDuringHashIsNotRemembered() throws {
-        let fixture = try SyntheticNet()
-        defer { fixture.remove() }
-        let content = fixture.content
-        let memo = RecklessVerifiedNetworkMemo(hash: { url, expected in
-            let matched = RecklessNetworkLoader.fileMatchesSHA256(url, expectedSHA256: expected)
-            try? (content + Data([0])).write(to: url)   // rewritten mid-hash: new size
-            return matched
-        })
-        let loader = RecklessNetworkLoader(network: fixture.net, memo: memo)
-        let fm = FileManager.default
-        // A whole-second date, which every filesystem stores exactly, so the
-        // restored identity below is byte-for-byte the one first seen.
-        let original = Date(timeIntervalSinceReferenceDate: 700_000_000)
-        try fm.setAttributes([.modificationDate: original], ofItemAtPath: fixture.file.path)
-
-        #expect(loader.requiredNetworkSatisfied(in: fixture.directory))
-        // Put back exactly the identity the first call saw before hashing —
-        // same bytes, size and modification date — so only a remembered match
-        // could answer the second call without hashing.
-        try content.write(to: fixture.file)
-        try fm.setAttributes([.modificationDate: original], ofItemAtPath: fixture.file.path)
-        _ = loader.requiredNetworkSatisfied(in: fixture.directory)
-        #expect(memo.hashCount == 2, "a match taken while the file changed was remembered")
     }
 
     // Fianchetto-k34ji. Gates: `.trustedSignedBundle` skips the ~60 MB hash
@@ -285,36 +258,46 @@ struct NetworkLoaderTests {
         #expect(memo.hashCount == hashes)
     }
 
-    @Test("trusted-bundle verification refuses a missing net")
-    func trustedBundleRefusesMissingNet() throws {
+    /// GATES: the public errors of Reckless's `ensure` keep their meaning now
+    /// that the transfer runs in the engine-neutral provisioner: a bad
+    /// download is `checksumMismatch`, a failed transfer or HTTP status is
+    /// `downloadFailed`, and only the one pinned URL is ever asked.
+    /// HOW IT COULD BREAK: the wrapper's mapping of the provisioner's failure
+    /// is reordered or collapsed. WHAT THE USER WOULD LOSE: an app that tells
+    /// "corrupt download" from "offline" (retry vs. report) gets the wrong one.
+    @Test(
+        "ensure maps a failed download onto the public LoaderError",
+        arguments: ["mismatch", "http", "offline"]
+    )
+    func downloadFailuresMapToLoaderError(_ failure: String) async throws {
         let fixture = try SyntheticNet()
         defer { fixture.remove() }
         try FileManager.default.removeItem(at: fixture.file)
-        let net = RecklessNetworkLoader.Network(
-            filename: fixture.net.filename,
-            sha256: fixture.net.sha256,
-            downloadURL: fixture.net.downloadURL,
-            byteCount: fixture.content.count
-        )
-        let loader = RecklessNetworkLoader(network: net, memo: RecklessVerifiedNetworkMemo())
-        #expect(!loader.requiredNetworkSatisfied(in: fixture.directory, verification: .trustedSignedBundle))
-    }
+        let spy = TransportSpy()
+        let loader = RecklessNetworkLoader(network: fixture.net, memo: RecklessVerifiedNetworkMemo())
 
-    @Test("Verification compares the complete SHA-256, not only the filename prefix")
-    func fullSHA256Verification() throws {
-        let dir = FileManager.default.temporaryDirectory
-            .appendingPathComponent("reckless-hash-\(UUID().uuidString)")
-        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: dir) }
-
-        let file = dir.appendingPathComponent("fixture.nnue")
-        try Data("swiftreckless-full-digest".utf8).write(to: file)
-        let digest = "5479707c3cd8b9efb81e5ecc2285cc26e1d9d20b0dbcf5a20ddcad07f8be6f29"
-        let samePrefixWrongDigest = "5479707c" + String(repeating: "0", count: 56)
-
-        #expect(RecklessNetworkLoader.fileMatchesSHA256(file, expectedSHA256: digest))
-        #expect(!RecklessNetworkLoader.fileMatchesSHA256(file, expectedSHA256: samePrefixWrongDigest))
-        #expect(!RecklessNetworkLoader.fileMatchesSHA256(file, expectedSHA256: "5479707c"))
+        do {
+            _ = try await loader.ensure(in: fixture.directory, progress: nil, transport: { url, staging in
+                spy.record(url: url, stagingURL: staging)
+                if failure == "offline" { throw URLError(.notConnectedToInternet) }
+                try Data("not the net".utf8).write(to: staging)
+                let status = failure == "http" ? 503 : 200
+                return HTTPURLResponse(url: url, statusCode: status, httpVersion: nil, headerFields: nil)!
+            })
+            Issue.record("ensure must fail")
+        } catch let error as RecklessNetworkLoader.LoaderError {
+            switch (failure, error) {
+            case ("mismatch", .checksumMismatch(let name)):
+                #expect(name == fixture.net.filename)
+            case ("http", .downloadFailed(let message)):
+                #expect(message == "\(fixture.net.filename): HTTP 503")
+            case ("offline", .downloadFailed(let message)):
+                #expect(message.hasPrefix("\(fixture.net.filename): "))
+            default:
+                Issue.record("\(failure) mapped to \(error)")
+            }
+        }
+        #expect(spy.requestedURLs == [fixture.net.downloadURL])
     }
 }
 
@@ -575,6 +558,72 @@ struct RecklessEngineSmokeTests {
         second.send("go depth 1")
         #expect(await awaitLine(second, timeout: .seconds(30)) { $0.hasPrefix("bestmove") },
                 "restarted engine never produced a bestmove")
+    }
+
+    /// GATES: Chess960 through the wrapper (Fianchetto-27ge6, full 960 support).
+    ///
+    /// HOW IT COULD BREAK BY ACCIDENT: a fork rebase or an FFI change stops
+    /// forwarding `setoption`, the option is renamed, or the FEN parser loses
+    /// Shredder/X-FEN castling rights, so a 960 position loses its castling or
+    /// castling is spoken in standard notation (`f1g1`, which in this position
+    /// is also a plain king move).
+    ///
+    /// WHAT THE USER WOULD LOSE: Chess960 games analysed with the wrong rules,
+    /// silently: a missed or invented castle changes every evaluation after it.
+    ///
+    /// Three checks: the engine offers and acknowledges `UCI_Chess960`; it
+    /// analyses a real 960 start position given as a Shredder-FEN (`HFhf`) to a
+    /// legal move; and in a position given as an X-FEN (`K`) where castling is
+    /// the only mate in one, it plays the castle as king-takes-rook (`f1h1`),
+    /// and after that castle is applied from the move list the side to move has
+    /// no move.
+    @Test(
+        "Chess960: UCI_Chess960 is offered, a Shredder-FEN start is analysed, castling is king-takes-rook",
+        .enabled(
+            if: RecklessEngineSmokeTests.stagedNetDir != nil
+                && !RecklessEngineSmokeTests.isForcedSourceStubBuild,
+            "needs the gitignored dev net staged in rust/networks and a real (non-stub) engine link"
+        )
+    )
+    func chess960() async throws {
+        let netDir = try #require(Self.stagedNetDir)
+        let engine = try #require(RecklessEngine(networkDirectory: netDir), "engine failed to start")
+        defer { engine.shutdown() }
+
+        engine.uci()
+        let handshake = try #require(await Self.lines(from: engine, timeout: .seconds(10)) { $0 == "uciok" })
+        #expect(handshake.contains("option name UCI_Chess960 type check default false"))
+
+        engine.send("setoption name UCI_Chess960 value true")
+        engine.send("ucinewgame")
+        engine.isReady()
+        let ready = try #require(await Self.lines(from: engine, timeout: .seconds(10)) { $0 == "readyok" })
+        #expect(ready.contains("info string set UCI_Chess960 to true"))
+
+        // Chess960 start position 0 (BBQNNRKR), Shredder-FEN castling rights.
+        engine.send("position fen bbqnnrkr/pppppppp/8/8/8/8/PPPPPPPP/BBQNNRKR w HFhf - 0 1")
+        engine.send("go depth 10")
+        let opening = try #require(
+            await Self.lines(from: engine, timeout: .seconds(120)) { $0.hasPrefix("bestmove ") }?.last
+        )
+        let move = opening.split(separator: " ").dropFirst().first.map(String.init) ?? ""
+        #expect(
+            move.range(of: "^[a-h][1-8][a-h][1-8][nbrq]?$", options: .regularExpression) != nil,
+            "\(opening) is not a move"
+        )
+
+        // King f1, rook h1 (X-FEN `K`): O-O puts the rook on f1, mating the
+        // boxed-in king on f8. No other white move mates.
+        let castleMate = "4rkr1/4p1p1/8/8/8/8/8/5K1R w K - 0 1"
+        engine.send("position fen \(castleMate)")
+        engine.send("go depth 6")
+        let mate = await Self.lines(from: engine, timeout: .seconds(60)) { $0.hasPrefix("bestmove ") }?.last
+        #expect(mate?.hasPrefix("bestmove f1h1") == true, "\(mate ?? "no bestmove")")
+
+        engine.send("position fen \(castleMate) moves f1h1")
+        engine.send("go depth 1")
+        let after = await Self.lines(from: engine, timeout: .seconds(30)) { $0.hasPrefix("bestmove ") }?.last
+        #expect(after == "bestmove (none)", "f1h1 was not applied as a castle: \(after ?? "no bestmove")")
     }
 
     // ── Several live engines (Fianchetto-6n4f) ───────────────────────────────

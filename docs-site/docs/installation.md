@@ -39,6 +39,9 @@ targets: [
         name: "MyChessApp",
         dependencies: [
             .product(name: "SwiftReckless", package: "SwiftReckless"),
+            // Opt-in: only if the app downloads its NNUE net at runtime.
+            // Apps that bundle the net leave it out and link no networking.
+            .product(name: "SwiftRecklessNetworkDownload", package: "SwiftReckless"),
         ]
     ),
 ]

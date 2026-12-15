@@ -1,7 +1,22 @@
 # NNUE Network Loader
 
-`RecklessNetworkLoader` downloads, verifies, and provisions the Reckless NNUE
-evaluation network. It must complete before `RecklessEngine` is created.
+`RecklessNetworkLoader` describes and verifies the Reckless NNUE evaluation
+network. Provide the net before `RecklessEngine` is created, in one of two ways:
+
+- **Bundle or supply it** (recommended for apps): ship `v54-5478683c.nnue` with
+  the app and point `RecklessEngine(networkDirectory:)` at its directory. The
+  `SwiftReckless` module only *checks* the net
+  (`requiredNetworkSatisfied(in:verification:)`, which the engine runs for you)
+  and contains no networking code.
+- **Download it at runtime** with the opt-in `SwiftRecklessNetworkDownload`
+  product, which adds `ensure(in:progress:)`. It is a separate product so that
+  apps that bundle the net link no networking code (on Linux, Windows and
+  Android, URLSession lives in `FoundationNetworking`, which only that product
+  links).
+
+```swift
+.product(name: "SwiftRecklessNetworkDownload", package: "SwiftReckless"),
+```
 
 !!! warning "Net must come before engine"
     `RecklessEngine.init(networkDirectory:)` returns `nil` — not a crash, but a
@@ -48,9 +63,18 @@ public struct RecklessNetworkLoader.Network: Sendable {
 ## The loader
 
 ```swift
+// SwiftReckless
 public struct RecklessNetworkLoader: Sendable {
     public init()
 
+    public func requiredNetworkSatisfied(
+        in directory: URL,
+        verification: RecklessNetworkVerification = .full
+    ) -> Bool
+}
+
+// SwiftRecklessNetworkDownload (opt-in product)
+extension RecklessNetworkLoader {
     @discardableResult
     public func ensure(
         in directory: URL,
@@ -72,7 +96,9 @@ public struct RecklessNetworkLoader: Sendable {
    immediately — **no download, no network access**.
 4. If missing or invalid: downloads to a temporary location, verifies the SHA-256
    digest (see [cross-platform note](#sha-256-verification-and-cross-platform-crypto)),
-   and atomically moves the file into place.
+   and atomically moves the file into place. The installed file is remembered as
+   verified, so the engine created next does not hash it again. The URLSession
+   is created on the first download, once per process.
 5. Returns the `URL` of the verified network file inside `directory`.
 
 The operation is **idempotent**. A warm launch with a valid net is a fast
@@ -108,7 +134,7 @@ try await RecklessNetworkLoader().ensure(in: dir) { p in
 ```swift
 public enum RecklessNetworkLoader.LoaderError: Error, Sendable {
     case checksumMismatch(String)   // complete downloaded digest did not match expected
-    case downloadFailed(String)     // URLSession error
+    case downloadFailed(String)     // transfer failed, or a non-2xx HTTP status
     case fileSystem(String)         // directory creation or atomic move failed
 }
 ```

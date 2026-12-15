@@ -27,8 +27,9 @@ against destroy) plus the Rust mutex/channel implementation.
 
 !!! warning "NNUE net must be present before init"
     `init(networkDirectory:)` returns `nil` if `v54-5478683c.nnue` is not present in
-    `networkDirectory` or does not match its pinned SHA-256. Call
-    `RecklessNetworkLoader().ensure(in:)` first.
+    `networkDirectory` or does not match its pinned SHA-256. Bundle the net, or
+    call `RecklessNetworkLoader().ensure(in:)` (opt-in
+    `SwiftRecklessNetworkDownload` product) first.
 
 ## Initializer
 

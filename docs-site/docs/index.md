@@ -20,14 +20,16 @@ either engine with minimal changes.
 | Type | Role |
 |---|---|
 | `RecklessEngine` | A live engine you talk to in UCI — `send(_:)` commands, read the `output` `AsyncStream`. |
-| `RecklessNetworkLoader` | Downloads and verifies (SHA-256) the required NNUE network at runtime. |
+| `RecklessNetworkLoader` | Verifies the required NNUE network (SHA-256, or size for a signed bundle). |
+| `SwiftRecklessNetworkDownload` | **Opt-in product**: `RecklessNetworkLoader.ensure(in:progress:)` downloads and verifies the net at runtime. |
 
 ## Requirements
 
 !!! warning "Provision the NNUE net before creating the engine"
     `RecklessEngine.init(networkDirectory:)` returns `nil` if the NNUE net
-    (`v54-5478683c.nnue`) is not present in `networkDirectory`. Always `await`
-    `RecklessNetworkLoader().ensure(in:)` first.
+    (`v54-5478683c.nnue`) is not present in `networkDirectory`. Bundle the net,
+    or `await` `RecklessNetworkLoader().ensure(in:)` from the opt-in
+    `SwiftRecklessNetworkDownload` product first.
 
 !!! warning "One engine per process"
     The Rust engine owns process-global state (lookup tables, NNUE weights). Only one
@@ -40,6 +42,7 @@ either engine with minimal changes.
 ```swift
 import Foundation
 import SwiftReckless
+import SwiftRecklessNetworkDownload   // the opt-in download product
 
 // 1. Ensure the NNUE net exists in a writable directory.
 let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]

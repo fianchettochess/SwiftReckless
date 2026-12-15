@@ -51,6 +51,22 @@ Release CI additionally runs the complete Swift suite on the freshly rebuilt
 Apple binary arm, where the live-engine test must execute, and builds/runs the
 SemVer-tagged fixture under `Tests/RemoteConsumer`.
 
+## Engine twins
+
+The NNUE hashing, the net check and the download provisioner are shared with
+SwiftStockfish as **twins**: the files listed in `Tools/check-engine-twins.py` must be
+byte-identical to SwiftStockfish's after name normalisation. Engine-specific facts
+(net names, digests, sizes, URLs, public errors) live only in
+`Sources/SwiftReckless/RecklessNetworkLoader.swift` and
+`Sources/SwiftRecklessNetworkDownload/RecklessNetworkLoader+Download.swift`. To change
+a twin, edit it here, run `python3 Tools/check-engine-twins.py --update`, copy
+`Tools/engine-twins/` into SwiftStockfish, port the change there, and run
+`python3 Tools/check-engine-twins.py --sibling <path to the other checkout>`
+from either repository. CI runs the check without `--sibling`; the release
+workflow (`.github/workflows/release.yml`) also checks out the sibling's default
+branch and runs it with `--sibling`, failing the release on drift, so land the
+port in the sibling's default branch before dispatching a release.
+
 ## Generated artifacts and privacy
 
 Do not commit NNUE networks, build directories, release archives, credentials,
