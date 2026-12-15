@@ -70,6 +70,26 @@ jobs:
           # authentication is reintroduced only in the two controlled steps.
           persist-credentials: false
 
+      - name: Check engine twins against the sibling repository
+        # SwiftStockfish and SwiftReckless carry byte-identical (normalised)
+        # copies of the NNUE twins. Each CI compares only its own copy with the
+        # committed snapshot, so a snapshot changed in one repository alone is
+        # invisible there; compare against the sibling's default branch here and
+        # fail the release on drift. (Fianchetto-ln54a) A backfill of a tag that
+        # predates the twin check has no script to run, so both steps skip then.
+        if: ${{ hashFiles('Tools/check-engine-twins.py') != '' }}
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: fianchettochess/SwiftStockfish
+          path: sibling-engine
+          fetch-depth: 1
+          set-safe-directory: false
+          persist-credentials: false
+
+      - name: Run the engine twin check
+        if: ${{ hashFiles('Tools/check-engine-twins.py') != '' }}
+        run: python3 Tools/check-engine-twins.py --sibling sibling-engine
+
       - name: Validate version, source revision, and collisions
         env:
           DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}

@@ -20,6 +20,8 @@ let package = Package(
             name: "SwiftRecklessRemoteConsumer",
             dependencies: [
                 .product(name: "SwiftReckless", package: "SwiftReckless"),
+                // The opt-in download product must be consumable at a tag too.
+                .product(name: "SwiftRecklessNetworkDownload", package: "SwiftReckless"),
             ]
         ),
     ]

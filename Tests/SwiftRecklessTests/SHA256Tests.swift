@@ -64,6 +64,9 @@ final class SHA256Tests: XCTestCase {
     }
 
     func testPaddingBoundariesMatchChunkedStreaming() {
+        // 55/56/64/65 bytes straddle the 64-byte block and the 56-byte
+        // length-appending boundary; every one must hash identically whether
+        // fed whole or in fragments.
         for (repeats, chunk) in [(55, 3), (56, 7), (63, 64), (64, 64), (65, 1), (119, 16)] {
             let input = String(repeating: "x", count: repeats)
             XCTAssertEqual(

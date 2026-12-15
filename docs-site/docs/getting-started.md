@@ -9,13 +9,16 @@ it is loaded from disk at runtime. The engine returns `nil` on initialization if
 file is missing or does not match its pinned SHA-256, so always ensure the net is
 present before creating the engine.
 
-`RecklessNetworkLoader.ensure(in:)` is idempotent: a valid, present net is never
+Bundle the net with your app, or download it at runtime with
+`RecklessNetworkLoader.ensure(in:)` from the opt-in `SwiftRecklessNetworkDownload`
+product (see Installation). `ensure(in:)` is idempotent: a valid, present net is never
 re-downloaded (it verifies the complete SHA-256 on Apple, Linux, and Android,
 then returns immediately). Only a missing or invalid file triggers a download.
 
 ```swift
 import Foundation
 import SwiftReckless
+import SwiftRecklessNetworkDownload   // the opt-in download product
 
 let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
 let netDir = support.appendingPathComponent("reckless-nets")
@@ -111,6 +114,7 @@ engine.shutdown() // sends "quit", joins the Rust thread, frees state, finishes 
 ```swift
 import Foundation
 import SwiftReckless
+import SwiftRecklessNetworkDownload   // the opt-in download product
 
 @main struct MinimalReckless {
     static func main() async throws {

@@ -1,7 +1,8 @@
 # Usage Examples
 
 The following examples use only the public Swift API (`RecklessEngine` and
-`RecklessNetworkLoader`). Each standalone snippet includes its required
+`RecklessNetworkLoader`, with `ensure(in:)` from the opt-in
+`SwiftRecklessNetworkDownload` product). Each standalone snippet includes its required
 imports.
 
 !!! warning "Read `output` sequentially; never cancel a pending read"
@@ -16,6 +17,7 @@ imports.
 ```swift
 import Foundation
 import SwiftReckless
+import SwiftRecklessNetworkDownload   // the opt-in download product
 
 func makeEngine() async throws -> RecklessEngine {
     let support = FileManager.default.urls(for: .applicationSupportDirectory,
