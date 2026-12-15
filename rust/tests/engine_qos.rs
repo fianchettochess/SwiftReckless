@@ -2,9 +2,9 @@
 // (Fianchetto-92xcy).
 //
 // Gates: the engine (UCI loop) thread runs at QOS_CLASS_UTILITY even when the
-// engine is created from a userInitiated caller. Search workers do NOT yet: on
-// Darwin a new pthread starts at default QoS, so they need the Reckless fork
-// change (ignored test `search_workers_run_at_utility_qos`). How it breaks by
+// engine is created from a userInitiated caller, and so do the search workers:
+// on Darwin a new pthread starts at default QoS, so the Reckless fork
+// (swiftreckless-v0.9.3) copies the spawning thread's QoS. How it breaks by
 // accident: the spawn path loses its QoS call (or someone moves engine
 // startup to a thread builder that cannot set it), and the workers silently
 // inherit the creating Swift queue's QoS again. What the user loses: search
@@ -144,10 +144,9 @@ fn engine_thread_runs_at_utility_qos_whatever_the_creator_runs_at() {
 
 /// The search workers are spawned by the Reckless fork with plain pthread
 /// attributes, and Darwin's pthread_create does not inherit QoS, so they run
-/// at default until the fork's spawn_inheriting_sink copies the spawning
-/// thread's QoS (fork patch for Fianchetto-92xcy; un-ignore with the tag bump).
+/// at default unless the fork's spawn_inheriting_sink copies the spawning
+/// thread's QoS (swiftreckless-v0.9.3, Fianchetto-92xcy).
 #[test]
-#[ignore = "needs the Reckless fork tag that inherits QoS in spawn_inheriting_sink (Fianchetto-92xcy)"]
 fn search_workers_run_at_utility_qos() {
     if !net_available() {
         return;

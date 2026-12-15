@@ -239,8 +239,8 @@ archive would silently produce a dead engine.
 ## The Reckless fork
 
 The Rust dependency is `github.com/fianchettochess/Reckless.git`, pinned to
-tag `swiftreckless-v0.9.1` (commit `de35beac9074137e9776af14859bf6f40562553c`)
-(`default-features = false`). The fork makes five patches to the
+tag `swiftreckless-v0.9.3` (commit `d802a3c5161c42daf413e6b61e2e6022a01155db`)
+(`default-features = false`). The fork makes seven patches to the
 upstream `codedeliveryservice/Reckless` at tag `v0.9.0`:
 
 1. Adds a `[lib]` target (the pinned upstream Reckless version is binary-only
@@ -255,6 +255,10 @@ upstream `codedeliveryservice/Reckless` at tag `v0.9.0`:
    instead of aborting.
 5. Makes sequential engine lifetimes safe by guarding global initialization,
    joining the worker pool, and allowing the NNUE network to be unloaded.
+6. Gives each engine its own output sink, inherited by the threads it spawns,
+   and a stable search-stack sentinel.
+7. On Apple, makes engine and table-clearing threads inherit the spawning
+   thread's QoS, so search runs at the utility class the wrapper sets.
 
 With `default-features = false`, the effective transitive dependency is just `libc`.
 

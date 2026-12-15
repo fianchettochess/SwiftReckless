@@ -443,7 +443,7 @@ the engine changes), so a checkout with no archive links stubs and says so.
 |---|---|
 | Upstream repository | [codedeliveryservice/Reckless](https://github.com/codedeliveryservice/Reckless) |
 | Version mapping | Upstream Reckless `0.9` maps to SwiftReckless `0.9.x`; wrapper-only releases increment the patch component |
-| Dependency actually used | Maintained fork **`github.com/fianchettochess/Reckless.git`**, pinned tag `swiftreckless-v0.9.1` (commit `de35beac9074137e9776af14859bf6f40562553c`), `default-features = false` (branch `swiftreckless` on upstream tag `v0.9.0`; five patches: a `[lib]` target, runtime NNUE loading, per-instance I/O, terminal-position guarding, and restart-safe lifecycle cleanup) |
+| Dependency actually used | Maintained fork **`github.com/fianchettochess/Reckless.git`**, pinned tag `swiftreckless-v0.9.3` (commit `d802a3c5161c42daf413e6b61e2e6022a01155db`), `default-features = false` (branch `swiftreckless` on upstream tag `v0.9.0`; seven patches: a `[lib]` target, runtime NNUE loading, per-instance I/O, terminal-position guarding, restart-safe lifecycle cleanup, a per-engine output sink, and engine threads that inherit the caller's QoS on Apple) |
 | Language | Rust |
 | License | **AGPL-3.0** |
 | Protocol | UCI (`run_io` implements the message loop) |

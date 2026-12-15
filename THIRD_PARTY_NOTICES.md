@@ -8,8 +8,8 @@ which is distributed under the GNU Affero General Public License, version 3.
 The exact source used by the current binary is:
 
 - repository: `https://github.com/fianchettochess/Reckless.git`
-- tag: `swiftreckless-v0.9.2`
-- commit: `dd4a230cdd5d570f1eb692e9091e433f8c009faa`
+- tag: `swiftreckless-v0.9.3`
+- commit: `d802a3c5161c42daf413e6b61e2e6022a01155db`
 - upstream base: `codedeliveryservice/Reckless` tag `v0.9.0`
 
 The full AGPL-3.0 text is reproduced in this repository's [LICENSE](LICENSE).

@@ -53,7 +53,7 @@ a consuming target links individually.
 |---|---|
 | Upstream | https://github.com/codedeliveryservice/Reckless |
 | License | AGPL-3.0 |
-| Fork used | `github.com/fianchettochess/Reckless.git`, pinned tag `swiftreckless-v0.9.1` (commit `de35beac9074137e9776af14859bf6f40562553c`) |
+| Fork used | `github.com/fianchettochess/Reckless.git`, pinned tag `swiftreckless-v0.9.3` (commit `d802a3c5161c42daf413e6b61e2e6022a01155db`) |
 | Fork branch | `swiftreckless` on upstream tag `v0.9.0` |
 
 The fork makes five focused patches: it adds a `[lib]` target (upstream Reckless is
