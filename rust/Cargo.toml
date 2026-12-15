@@ -35,7 +35,7 @@ libc = "0.2"
 # the fork branch is rebased. To pull upstream: rebase `swiftreckless` onto the
 # new upstream tag, tag that commit (e.g. `swiftreckless-v0.10.0`), and bump the
 # `tag` below.
-reckless = { git = "https://github.com/fianchettochess/Reckless.git", tag = "swiftreckless-v0.9.2", default-features = false }
+reckless = { git = "https://github.com/fianchettochess/Reckless.git", tag = "swiftreckless-v0.9.3", default-features = false }
 
 [profile.release]
 # LTO is disabled to ensure the C-exported rk_ffi_* symbols appear in
