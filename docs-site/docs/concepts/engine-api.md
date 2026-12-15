@@ -1,13 +1,12 @@
 # Engine API
 
 `RecklessEngine` is the public Swift interface to the Reckless UCI engine. It wraps
-the C FFI bridge in `CReckless`, exposes a cancellation-safe UCI output channel
-(`cancellationSafeOutput`, plus an `AsyncStream<String>` compatibility adapter), and
-provides convenience methods for common UCI commands.
+the C FFI bridge, exposes the engine's UCI output as one `AsyncStream<String>`, and
+offers the `UCIEngine` surface — `send(_:)`, `output`, `uci()`, `isReady()`,
+`quit()` — plus `shutdown()`.
 
-Its shape mirrors `StockfishEngine` in SwiftStockfish by design, so the Fianchetto
-`UCIInfoParser` / `EngineProbe` layer can be adapted to either engine with minimal
-changes.
+Its shape mirrors `StockfishEngine` in SwiftStockfish by design, so one
+send-command / read-output loop drives either engine.
 
 ## Declaration
 
@@ -18,13 +17,13 @@ public final class RecklessEngine: @unchecked Sendable
 `@unchecked Sendable` is backed by a Swift teardown lock (which orders sends
 against destroy) plus the Rust mutex/channel implementation.
 
-## Lifecycle constraints
+## Lifecycle
 
-!!! danger "One live engine per process"
-    The Rust engine owns process-global state: lookup tables and the loaded NNUE
-    weights. SwiftReckless rejects an overlapping engine with a `nil` initializer.
-    Sequential lifetimes are supported after the current engine completes a
-    clean `shutdown()`; see the lifecycle note below.
+!!! note "Several live engines per process"
+    Each engine has its own search thread(s), transposition table, options and
+    output. All live engines share one read-only copy of the ~60 MB NNUE net,
+    loaded by the first engine and unloaded when the last one shuts down. Every
+    live engine must use the same net file contents.
 
 !!! warning "NNUE net must be present before init"
     `init(networkDirectory:)` returns `nil` if `v54-5478683c.nnue` is not present in
@@ -34,99 +33,54 @@ against destroy) plus the Rust mutex/channel implementation.
 ## Initializer
 
 ```swift
-public init?(networkDirectory: URL)
+public init?(
+    networkDirectory: URL,
+    networkVerification: RecklessNetworkVerification = .full
+)
 ```
 
 - Creates and starts a Reckless engine instance. Under the hood:
-    1. Verifies `networkDirectory/v54-5478683c.nnue` against its complete pinned
-       SHA-256 (`RecklessNetworkLoader.requiredNetworkSatisfied(in:)`). A match
-       is remembered for that path, size and modification date, so creating
-       the engine again does not rehash the file.
-    2. Calls `rk_create(network_path)`, which loads the NNUE net and spawns a
-       background thread running the Reckless UCI loop.
+    1. Checks `networkDirectory/v54-5478683c.nnue`
+       (`RecklessNetworkLoader.requiredNetworkSatisfied(in:verification:)`).
+       With `.full` (the default) that is the complete pinned SHA-256; a match is
+       remembered for that path, size and modification date, so creating the
+       engine again in the same process does not rehash the file. With
+       `.trustedSignedBundle` it checks only presence and the pinned byte size —
+       use that **only** for a net inside a code-signed app bundle.
+    2. Calls `rk_create(network_path)`, which maps the net file, installs one copy
+       of the weights if no engine holds them yet, and starts a background
+       thread running the Reckless UCI loop. On Apple platforms that thread runs
+       at utility QoS.
     3. Registers the C output callback that feeds `output`.
-- Returns `nil` if the net is absent or damaged, or if the Rust FFI layer could
-  not start.
+- Returns `nil` if the build links the stub backend, the net is absent or
+  damaged, or the Rust FFI layer could not start.
 
-## Properties
-
-### `cancellationSafeOutput`
+## `output`
 
 ```swift
-public var cancellationSafeOutput: RecklessOutput { get }
+public let output: AsyncStream<String>
 ```
 
-Cancellation-safe, process-lifetime UCI output. Lines are delivered in order,
-stripped of their trailing newline. Cancelling or breaking one iterator leaves the
-channel reusable for later reads. **Prefer this surface for any consumer that stops
-and restarts reads** (e.g. handshake loop, then a separate `bestmove` loop). The
-channel finishes when the engine is destroyed (`deinit` or explicit `shutdown()`)
-or when the engine thread exits.
+Ordered UCI output lines, without trailing newlines. Unbounded-buffered: lines
+that arrive while nobody is reading wait for the next read. Like any
+`AsyncStream` it is single-consumer — read it from one task at a time. Leaving a
+`for await` loop early keeps the remaining lines for a later loop, but
+cancelling a task while it is suspended in `next()` finishes the stream for
+good. The simplest shape is one reader task for the engine's whole lifetime that
+appends to your own buffer. The stream finishes when the engine is destroyed
+(`deinit` or `shutdown()`) or its thread exits.
 
-### `output`
+## Commands
 
-```swift
-public var output: AsyncStream<String> { get }
-```
+| Method | Sends |
+|---|---|
+| `send(_ command: String)` | the raw command (no trailing newline needed); thread-safe |
+| `uci()` | `uci` — the engine answers `id` / `option` lines, then `uciok` |
+| `isReady()` | `isready` — the engine answers `readyok` once pending work is done |
+| `quit()` | `quit` — asks the UCI loop to exit; use `shutdown()` to join and free |
 
-Compatibility shim for the shared `UCIEngine` protocol; **single-consumer and
-non-restartable** — breaking out of its `for await` loop ends it permanently. The
-stream is unbounded-buffered — iterate promptly if you care about back-pressure. It
-finishes when the engine is destroyed (`deinit` or explicit `shutdown()`).
-
-!!! warning "Mutually exclusive with `cancellationSafeOutput`"
-    Consuming (or even first-accessing) both surfaces splits UCI lines between two
-    consumers — an awaited `bestmove` can be silently diverted and lost. Pick one
-    surface per engine.
-
-## Raw command interface
-
-### `send(_:)`
-
-```swift
-public func send(_ command: String)
-```
-
-Send a raw UCI command string (no trailing newline needed). Thread-safe; can be
-called from any Swift concurrency context.
-
-## Convenience UCI commands
-
-### `uci()`
-
-```swift
-public func uci()
-```
-
-Send `uci`. The engine replies with its `id name`, `id author`, zero or more
-`option` lines, then `uciok`.
-
-### `isReady()`
-
-```swift
-public func isReady()
-```
-
-Send `isready`. The engine replies `readyok` once all pending work (including any
-previous `ucinewgame` or `position` processing) is complete.
-
-### `newGame()`
-
-```swift
-public func newGame()
-```
-
-Send `ucinewgame` to reset hash tables and engine state for a new game.
-
-### `quit()`
-
-```swift
-public func quit()
-```
-
-Send `quit`, asking the UCI loop to exit. This method sends the UCI command only;
-the wrapper still owns the thread handle and engine state. Use `shutdown()` for
-synchronous, idempotent joining and destruction.
+Positions and searches are plain UCI through `send(_:)`, for example
+`send("position startpos moves e2e4")`, `send("go depth 20")`, `send("stop")`.
 
 ### `shutdown()`
 
@@ -136,64 +90,8 @@ public func shutdown()
 
 Send the bridge teardown, join the Rust thread, free its state, and finish
 `output`. Calls after the first are no-ops; a concurrent `send(_:)` is ordered
-safely before or after teardown.
-
-## Position and search helpers
-
-### `setPosition(fen:moves:)`
-
-```swift
-public func setPosition(fen: String = "startpos", moves: [String] = [])
-```
-
-Compose and send a `position` command. Pass `"startpos"` (the default) for the
-starting position, or a full FEN string for any other position. `moves` is an
-optional list of long-algebraic moves (`"e2e4"`, `"e7e5"`, …) applied on top of
-the position.
-
-Examples:
-
-```swift
-engine.setPosition()                               // position startpos
-engine.setPosition(fen: "startpos",
-                   moves: ["e2e4", "e7e5"])        // position startpos moves e2e4 e7e5
-engine.setPosition(fen: "rnbqkbnr/pp1ppppp/8/2p5/4P3/8/PPPP1PPP/RNBQKBNR w KQkq c6 0 2")
-```
-
-### `goInfinite()`
-
-```swift
-public func goInfinite()
-```
-
-Start an infinite search (`go infinite`). Send `stop()` to halt it; the engine
-then emits a `bestmove` line.
-
-### `go(depth:)`
-
-```swift
-public func go(depth: Int)
-```
-
-Start a depth-limited search (`go depth <n>`). The engine emits `info` lines as it
-searches and a final `bestmove` line.
-
-### `go(wtime:btime:winc:binc:)`
-
-```swift
-public func go(wtime: Int, btime: Int, winc: Int = 0, binc: Int = 0)
-```
-
-Start a time-managed search. All times are in milliseconds.
-
-### `stop()`
-
-```swift
-public func stop()
-```
-
-Send `stop` to halt an in-progress infinite or depth search. The engine immediately
-emits a `bestmove` line.
+safely before or after teardown. The join can block while a search winds down,
+so call it off the main actor.
 
 ## Teardown sequence
 
@@ -202,13 +100,8 @@ The Rust FFI crate guarantees:
 1. `rk_destroy` (called by `shutdown()` and `deinit`) sends `"quit"`, drops the command channel,
    and `join()`s the engine thread.
 2. After `rk_destroy` returns, no further output callbacks can fire.
-3. All memory allocated by the Rust engine (NNUE weights, hash tables) is freed.
-
-There is no use-after-free window. Pinned fork tag `swiftreckless-v0.9.1`
-(commit `de35beac9074137e9776af14859bf6f40562553c`) guards global table
-initialization, joins the worker pool, and supports unloading the NNUE network.
-The FFI therefore rejects overlap but releases its lifecycle slot after a clean
-destroy so another sequential engine lifetime can start.
+3. Memory the engine allocated (hash tables, search state) is freed; the NNUE
+   weights are freed with the last live engine.
 
 ## See also
 

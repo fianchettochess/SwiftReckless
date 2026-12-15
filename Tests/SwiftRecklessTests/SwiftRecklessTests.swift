@@ -247,6 +247,59 @@ struct NetworkLoaderTests {
         #expect(memo.hashCount == 2, "a match taken while the file changed was remembered")
     }
 
+    // Fianchetto-k34ji. Gates: `.trustedSignedBundle` skips the ~60 MB hash
+    // only when the file has the pinned size, and `.full` (and any net
+    // without a pinned size) still hashes. How it breaks by accident: the
+    // mode check inverts or the size compare is dropped, so either every
+    // launch re-hashes (the latency the mode exists to remove) or a
+    // downloaded, damaged net is accepted (wrong evaluations everywhere).
+    @Test(
+        "trusted-bundle verification checks size instead of hashing; full still hashes",
+        arguments: [
+            // (pinned size offset, verification, expected result, expected hashes)
+            (Optional(0), RecklessNetworkVerification.trustedSignedBundle, true, 0),
+            (Optional(1), .trustedSignedBundle, false, 0),
+            (nil, .trustedSignedBundle, false, 1),
+            (Optional(0), .full, false, 1),
+        ] as [(Int?, RecklessNetworkVerification, Bool, Int)]
+    )
+    func trustedBundleVerification(
+        sizeOffset: Int?, verification: RecklessNetworkVerification, expected: Bool, hashes: Int
+    ) throws {
+        let fixture = try SyntheticNet()
+        defer { fixture.remove() }
+        // Same size, one flipped byte: only a hash can tell.
+        var damaged = fixture.content
+        damaged[damaged.count / 2] ^= 0x01
+        try damaged.write(to: fixture.file)
+
+        let net = RecklessNetworkLoader.Network(
+            filename: fixture.net.filename,
+            sha256: fixture.net.sha256,
+            downloadURL: fixture.net.downloadURL,
+            byteCount: sizeOffset.map { fixture.content.count + $0 }
+        )
+        let memo = RecklessVerifiedNetworkMemo()
+        let loader = RecklessNetworkLoader(network: net, memo: memo)
+        #expect(loader.requiredNetworkSatisfied(in: fixture.directory, verification: verification) == expected)
+        #expect(memo.hashCount == hashes)
+    }
+
+    @Test("trusted-bundle verification refuses a missing net")
+    func trustedBundleRefusesMissingNet() throws {
+        let fixture = try SyntheticNet()
+        defer { fixture.remove() }
+        try FileManager.default.removeItem(at: fixture.file)
+        let net = RecklessNetworkLoader.Network(
+            filename: fixture.net.filename,
+            sha256: fixture.net.sha256,
+            downloadURL: fixture.net.downloadURL,
+            byteCount: fixture.content.count
+        )
+        let loader = RecklessNetworkLoader(network: net, memo: RecklessVerifiedNetworkMemo())
+        #expect(!loader.requiredNetworkSatisfied(in: fixture.directory, verification: .trustedSignedBundle))
+    }
+
     @Test("Verification compares the complete SHA-256, not only the filename prefix")
     func fullSHA256Verification() throws {
         let dir = FileManager.default.temporaryDirectory
@@ -262,112 +315,6 @@ struct NetworkLoaderTests {
         #expect(RecklessNetworkLoader.fileMatchesSHA256(file, expectedSHA256: digest))
         #expect(!RecklessNetworkLoader.fileMatchesSHA256(file, expectedSHA256: samePrefixWrongDigest))
         #expect(!RecklessNetworkLoader.fileMatchesSHA256(file, expectedSHA256: "5479707c"))
-    }
-}
-
-@Suite("Reckless output cancellation")
-struct RecklessOutputTests {
-    @Test("pre-subscription lines remain buffered")
-    func preSubscriptionBuffering() async {
-        let storage = RecklessOutputStorage()
-        let output = RecklessOutput(storage: storage)
-        storage.yield("prebuffered")
-        let iterator = output.makeAsyncIterator()
-        #expect(await iterator.next() == "prebuffered")
-    }
-
-    @Test("cancelling one waiter does not terminate a successor")
-    func cancellationIsPerWaiter() async {
-        let storage = RecklessOutputStorage()
-        let output = RecklessOutput(storage: storage)
-        let cancelled = Task {
-            let iterator = output.makeAsyncIterator()
-            return await iterator.next()
-        }
-        while storage.waitingConsumerCount == 0 { await Task.yield() }
-        cancelled.cancel()
-        #expect(await cancelled.value == nil)
-
-        storage.yield("after-cancel")
-        let successor = output.makeAsyncIterator()
-        #expect(await successor.next() == "after-cancel")
-    }
-
-    @Test("breaking an iterator leaves the channel reusable")
-    func naturalBreakIsReusable() async {
-        let storage = RecklessOutputStorage()
-        let output = RecklessOutput(storage: storage)
-        storage.yield("first")
-        for await line in output {
-            #expect(line == "first")
-            break
-        }
-        storage.yield("second")
-        let successor = output.makeAsyncIterator()
-        #expect(await successor.next() == "second")
-    }
-
-    @Test("finish drains buffered lines before EOF")
-    func finishDrainsBuffer() async {
-        let storage = RecklessOutputStorage()
-        let output = RecklessOutput(storage: storage)
-        storage.yield("last")
-        storage.finish()
-        let iterator = output.makeAsyncIterator()
-        #expect(await iterator.next() == "last")
-        #expect(await iterator.next() == nil)
-    }
-
-    // RecklessEngine.output used to be a computed property that built a fresh
-    // AsyncStream + forwarding Task per access — each access spawned a
-    // competing FIFO consumer that silently stole lines. The cached box must
-    // hold ONE forwarding consumer no matter how often the property is read.
-    // (Tested at the box level: the property itself lives on RecklessEngine,
-    // which cannot be constructed without the gitignored net + Rust engine.)
-    @Test("repeated output access spawns exactly one FIFO consumer and steals no lines")
-    func forwardedOutputIsSingleInstance() async {
-        let storage = RecklessOutputStorage()
-        let forwarded = RecklessForwardedOutput(storage: storage)
-
-        let first = forwarded.stream
-        _ = forwarded.stream   // a second access must NOT add a second consumer
-        _ = forwarded.stream   // nor a third
-
-        // Wait until the forwarding consumer is parked on the FIFO, then give
-        // any would-be extra consumers ample chance to park too.
-        while storage.waitingConsumerCount < 1 { await Task.yield() }
-        for _ in 0..<100 { await Task.yield() }
-        #expect(storage.waitingConsumerCount == 1,
-                "repeated .output access must not spawn competing FIFO consumers")
-
-        // With a single consumer, every line reaches the one stream in order —
-        // nothing is stolen by a discarded stream's forwarder. Bounded by a
-        // timeout race: pre-fix, stolen lines would leave this read suspended
-        // forever (a hang, not a failure), so the timer converts a regression
-        // into a clean red.
-        storage.yield("one")
-        storage.yield("two")
-        let received = await withTaskGroup(of: [String].self) { group in
-            group.addTask {
-                var lines: [String] = []
-                var iterator = first.makeAsyncIterator()
-                while lines.count < 2, let line = await iterator.next() {
-                    lines.append(line)
-                }
-                return lines
-            }
-            group.addTask {
-                try? await Task.sleep(nanoseconds: 5_000_000_000)
-                return []  // timed out — lines were stolen by a competing consumer
-            }
-            let winner = await group.next() ?? []
-            group.cancelAll()
-            return winner
-        }
-        #expect(received == ["one", "two"],
-                "every line must reach the single shared stream, in order")
-
-        storage.finish()
     }
 }
 
@@ -461,19 +408,12 @@ struct RecklessEngineSmokeTests {
         RecklessBackend.current == .stub
     }
 
-    /// Race the output stream against a timeout; true if a matching line arrives.
+    /// Wait for a matching line; true if one arrives before the timeout.
+    /// Lines before the match are consumed. A timeout leaves the engine's
+    /// output stream and the lines already buffered intact.
     private func awaitLine(_ engine: RecklessEngine, timeout: Duration,
                            where pred: @escaping @Sendable (String) -> Bool) async -> Bool {
-        await withTaskGroup(of: Bool.self) { group in
-            group.addTask {
-                for await line in engine.cancellationSafeOutput where pred(line) { return true }
-                return false
-            }
-            group.addTask { (try? await Task.sleep(for: timeout)) != nil ? false : false }
-            let result = await group.next() ?? false
-            group.cancelAll()
-            return result
-        }
+        await Self.lines(from: engine, timeout: timeout, until: pred) != nil
     }
 
     // A RECORDED skip, never a silent pass: this is the package's only
@@ -504,19 +444,6 @@ struct RecklessEngineSmokeTests {
         engine.isReady()
         #expect(await awaitLine(engine, timeout: .seconds(5)) { $0 == "readyok" }, "no readyok")
 
-        // Cancel an idle waiter, then prove a fresh iterator still receives
-        // output from the same process-lifetime engine.
-        let cancelledWaiter = Task {
-            let iterator = engine.cancellationSafeOutput.makeAsyncIterator()
-            return await iterator.next()
-        }
-        try? await Task.sleep(for: .milliseconds(25))
-        cancelledWaiter.cancel()
-        #expect(await cancelledWaiter.value == nil)
-        engine.isReady()
-        #expect(await awaitLine(engine, timeout: .seconds(5)) { $0 == "readyok" },
-                "output did not survive iterator cancellation")
-
         engine.send("go depth 1")
         #expect(await awaitLine(engine, timeout: .seconds(30)) { $0.hasPrefix("bestmove") }, "no bestmove")
 
@@ -538,6 +465,23 @@ struct RecklessEngineSmokeTests {
         engine.shutdown()
         engine.shutdown() // idempotent
         engine.send("isready") // safe no-op after teardown
+
+        // Shutdown must finish `output`, or a consumer's lifetime read loop
+        // (FianchettoKit's EngineProbe pump) waits forever on a dead engine.
+        // Lines still buffered drain first; then the stream ends.
+        let drained = Task {
+            var count = 0
+            for await _ in engine.output { count += 1 }
+            return count
+        }
+        let ended = await withTaskGroup(of: Bool.self) { group in
+            group.addTask { _ = await drained.value; return true }
+            group.addTask { try? await Task.sleep(for: .seconds(5)); return false }
+            let first = await group.next() ?? false
+            group.cancelAll()
+            return first
+        }
+        #expect(ended, "output did not finish after shutdown()")
     }
 
     // The same refusal as the loader test above, through the real entry point
@@ -567,6 +511,28 @@ struct RecklessEngineSmokeTests {
         let engine = RecklessEngine(networkDirectory: dir)
         engine?.shutdown()
         #expect(engine == nil, "an engine started on a net that fails its pinned SHA-256")
+    }
+
+    // Fianchetto-k34ji: the pinned byteCount must be the real net's size, or
+    // a signed-bundle app (which opts into `.trustedSignedBundle`) could never
+    // start Reckless. Also proves init threads the mode through.
+    @Test(
+        "a trusted-bundle engine starts on the real net",
+        .enabled(
+            if: RecklessEngineSmokeTests.stagedNetDir != nil
+                && !RecklessEngineSmokeTests.isForcedSourceStubBuild,
+            "needs the gitignored dev net staged in rust/networks and a real (non-stub) engine link"
+        )
+    )
+    func trustedBundleEngineStarts() async throws {
+        let netDir = try #require(Self.stagedNetDir)
+        let engine = try #require(
+            RecklessEngine(networkDirectory: netDir, networkVerification: .trustedSignedBundle),
+            "the real net failed the pinned byteCount"
+        )
+        defer { engine.shutdown() }
+        engine.isReady()
+        #expect(await awaitLine(engine, timeout: .seconds(10)) { $0 == "readyok" })
     }
 
     // The restart contract (fork swiftreckless-v0.9.1): a clean shutdown of
@@ -628,24 +594,22 @@ struct RecklessEngineSmokeTests {
     ]
 
     /// Read lines until one matches `done`; nil on timeout or end of output.
+    /// The engine's output is drained by one long-lived pump into a buffer,
+    /// and waiters poll that buffer, so a timeout never cancels a reader of
+    /// the shared stream (cancelling one terminates it, which would turn one
+    /// timeout into misleading failures in every later wait on the engine).
     private static func lines(from engine: RecklessEngine, timeout: Duration,
                               until done: @escaping @Sendable (String) -> Bool) async -> [String]? {
-        await withTaskGroup(of: [String]?.self) { group in
-            group.addTask {
-                var collected: [String] = []
-                for await line in engine.cancellationSafeOutput {
-                    collected.append(line)
-                    if done(line) { return collected }
-                }
-                return nil
+        let buffer = LineBuffer.forEngine(engine)
+        let deadline = ContinuousClock.now + timeout
+        var collected: [String] = []
+        while true {
+            while let line = buffer.popFirst() {
+                collected.append(line)
+                if done(line) { return collected }
             }
-            group.addTask {
-                try? await Task.sleep(for: timeout)
-                return nil
-            }
-            let result = await group.next() ?? nil
-            group.cancelAll()
-            return result
+            if buffer.isFinished || ContinuousClock.now >= deadline { return nil }
+            try? await Task.sleep(for: .milliseconds(5))
         }
     }
 
@@ -654,13 +618,13 @@ struct RecklessEngineSmokeTests {
     private static func search(_ engine: RecklessEngine, _ position: String, depth: Int) async -> [String]? {
         engine.send("setoption name Threads value 1")
         engine.send("setoption name Hash value 16")
-        engine.newGame()
+        engine.send("ucinewgame")
         engine.send(position)
         engine.isReady()
         guard await lines(from: engine, timeout: .seconds(30), until: { $0 == "readyok" }) != nil else {
             return nil
         }
-        engine.go(depth: depth)
+        engine.send("go depth \(depth)")
         return await lines(from: engine, timeout: .seconds(120), until: { $0.hasPrefix("bestmove") })?
             .map { line in
                 var kept: [Substring] = []
@@ -771,5 +735,58 @@ struct RecklessEngineSmokeTests {
                     "live engine's search changed while other engines came and went")
         }
         #expect(await churn.value, "an engine failed to start or search during churn")
+    }
+}
+
+/// Drains one engine's output stream for the life of the engine; see
+/// `RecklessEngineSmokeTests.lines(from:timeout:until:)`.
+private final class LineBuffer: @unchecked Sendable {
+    private static let registryLock = NSLock()
+    nonisolated(unsafe) private static var registry: [ObjectIdentifier: LineBuffer] = [:]
+
+    static func forEngine(_ engine: RecklessEngine) -> LineBuffer {
+        registryLock.lock()
+        defer { registryLock.unlock() }
+        if let existing = registry[ObjectIdentifier(engine)], existing.engine === engine { return existing }
+        let fresh = LineBuffer(engine)
+        registry[ObjectIdentifier(engine)] = fresh
+        return fresh
+    }
+
+    private let engine: RecklessEngine
+    private let lock = NSLock()
+    private var pending: [String] = []
+    private var finished = false
+
+    private init(_ engine: RecklessEngine) {
+        self.engine = engine
+        let stream = engine.output
+        Task.detached { [self] in
+            for await line in stream {
+                append(line)
+            }
+            markFinished()
+        }
+    }
+
+    private func append(_ line: String) {
+        lock.lock(); defer { lock.unlock() }
+        pending.append(line)
+    }
+
+    private func markFinished() {
+        lock.lock(); defer { lock.unlock() }
+        finished = true
+    }
+
+    /// Removes and returns the oldest buffered line; lines after a match stay.
+    func popFirst() -> String? {
+        lock.lock(); defer { lock.unlock() }
+        return pending.isEmpty ? nil : pending.removeFirst()
+    }
+
+    var isFinished: Bool {
+        lock.lock(); defer { lock.unlock() }
+        return finished && pending.isEmpty
     }
 }

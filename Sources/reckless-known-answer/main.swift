@@ -269,10 +269,10 @@ let buf = LineBuffer()
 let collectSema = DispatchSemaphore(value: 0)
 let verbose = ProcessInfo.processInfo.environment["RECKLESS_KNOWN_ANSWER_VERBOSE"] == "1"
 
-// One cancellation-safe consumer for the engine's whole lifetime, as
-// RecklessEngine's documentation requires.
+// One consumer for the engine's whole lifetime, as RecklessEngine's
+// documentation recommends.
 let collectTask = Task.detached {
-    for await line in engine.cancellationSafeOutput {
+    for await line in engine.output {
         buf.append(line)
         if verbose { writeErr("[engine] \(line)\n") }
     }
@@ -321,15 +321,15 @@ ledger.require(
 
 func search(fen: String, depth: Int, timeoutSeconds: Double = 120) -> SearchResult {
     buf.reset()
-    engine.newGame()
+    engine.send("ucinewgame")
     engine.isReady()
     guard waitFor("readyok", in: buf, timeoutSeconds: 30) else {
         bail("timed out waiting for readyok before \(fen) depth \(depth)")
     }
 
     buf.reset()
-    engine.setPosition(fen: fen)
-    engine.go(depth: depth)
+    engine.send(fen == "startpos" ? "position startpos" : "position fen \(fen)")
+    engine.send("go depth \(depth)")
     guard waitFor("bestmove", in: buf, timeoutSeconds: timeoutSeconds) else {
         bail("timed out waiting for bestmove: \(fen) depth \(depth) (\(timeoutSeconds) s)")
     }

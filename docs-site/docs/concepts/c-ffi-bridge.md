@@ -72,9 +72,11 @@ void        rk_send_command(...)                 { rk_ffi_send_command(...); }
 - Input is delivered via `mpsc::Sender`; `rk_send_command` is therefore thread-safe
   (it only calls `Sender::send`).
 - Each UCI output line fires the registered `RKOutputCallback` on the engine
-  thread or a search-worker thread. `RecklessEngine` feeds its lock-protected
-  output FIFO (`RecklessOutputStorage`) from the callback, so callers must not
-  assume a particular callback thread or call back into `rk_ffi_*` from it.
+  thread or a search-worker thread. `RecklessEngine` yields each line into its
+  `output` stream's continuation from the callback, so callers must not assume a
+  particular callback thread or call back into `rk_ffi_*` from it.
+- On Apple platforms the engine thread runs at `QOS_CLASS_UTILITY`, so searches
+  leave headroom for the main thread.
 - `rk_destroy` sends `"quit"`, drops the `Sender` (causing `run_io` to observe
   channel closure), and `join()`s the thread. After it returns, the callback can
   never fire — there is no use-after-free window.
@@ -106,10 +108,10 @@ rk_set_output_callback(engine, { linePtr, ctx in
         // NULL line = the engine-thread-exit sentinel (normal quit or a
         // contained Rust panic): finish the output channel so consumers
         // receive EOF instead of hanging.
-        me.outputStorage.finish()
+        me.continuation.finish()
         return
     }
-    me.outputStorage.yield(String(cString: linePtr))
+    me.continuation.yield(String(cString: linePtr))
 }, context)
 
 // send(_:)
@@ -118,12 +120,11 @@ command.withCString { rk_send_command(engine, $0) }
 // Teardown: shutdown() — idempotent (teardown lock + isShutdown flag);
 // deinit merely calls it if explicit teardown was omitted.
 rk_destroy(engine)
-outputStorage.finish()
+continuation.finish()
 ```
 
-The callback yields into `RecklessOutputStorage` — the lock-protected FIFO behind
-`cancellationSafeOutput` and the `output` adapter — not into a bare
-`AsyncStream.Continuation`. The unretained pointer is safe because `shutdown()`
+The callback yields straight into the `AsyncStream.Continuation` behind
+`output`, as `StockfishEngine` does. The unretained pointer is safe because `shutdown()`
 (called by `deinit` at the latest) calls `rk_destroy` (which joins the engine
 thread) before `self` is deallocated, guaranteeing the callback cannot fire
 against a freed object.

@@ -4,13 +4,12 @@ The following examples use only the public Swift API (`RecklessEngine` and
 `RecklessNetworkLoader`). Each standalone snippet includes its required
 imports.
 
-!!! warning "Use `cancellationSafeOutput` for sequential reads"
-    `output` is a single-consumer `AsyncStream` — breaking out of its loop ends it
-    permanently, so a later `for await` gets immediate EOF. Use
-    `cancellationSafeOutput` for sequential/restartable reads (as every example
-    below does); never consume both surfaces on one engine. `output` is only for
-    generic `UCIEngine` consumers that retain one long-lived subscription for the
-    engine's whole life.
+!!! warning "Read `output` sequentially; never cancel a pending read"
+    `output` is a single-consumer `AsyncStream`. Leaving a `for await` loop early
+    keeps the remaining lines for the next loop (as every example below relies
+    on), but cancelling a task while it waits in `next()` finishes the stream
+    for good. Long-lived consumers keep one reader task for the engine's whole
+    life and buffer lines themselves.
 
 ## Setup: provision the net, create the engine, and handshake
 
@@ -39,9 +38,9 @@ func makeEngine() async throws -> RecklessEngine {
     }
 
     // 3. Handshake: uci → uciok → isready → readyok.
-    // cancellationSafeOutput survives the `break` below; `output` would not.
+    // Lines after the `break` stay buffered for the next loop.
     engine.uci()
-    for await line in engine.cancellationSafeOutput {
+    for await line in engine.output {
         if line == "uciok"   { engine.isReady() }
         if line == "readyok" { break }
     }
@@ -53,9 +52,9 @@ func makeEngine() async throws -> RecklessEngine {
 
 ```swift
 func bestMove(for fen: String, depth: Int, engine: RecklessEngine) async -> String? {
-    engine.setPosition(fen: fen)
-    engine.go(depth: depth)
-    for await line in engine.cancellationSafeOutput {
+    engine.send("position fen \(fen)")
+    engine.send("go depth \(depth)")
+    for await line in engine.output {
         if line.hasPrefix("bestmove ") {
             return line.split(separator: " ").dropFirst().first.map(String.init)
         }
@@ -105,9 +104,9 @@ func parseInfo(_ line: String) -> Eval? {
     return eval
 }
 
-engine.setPosition(fen: "startpos", moves: ["e2e4", "e7e5"])
-engine.go(depth: 24)
-for await line in engine.cancellationSafeOutput {
+engine.send("position startpos moves e2e4 e7e5")
+engine.send("go depth 24")
+for await line in engine.output {
     if let eval = parseInfo(line) {
         let score = eval.scoreCp.map { "\($0)cp" } ?? "mate \(eval.mateIn ?? 0)"
         print("depth \(eval.depth)  score \(score)  pv \(eval.pv.prefix(5).joined(separator: " "))")
@@ -119,15 +118,15 @@ for await line in engine.cancellationSafeOutput {
 ## Infinite analysis with `stop`
 
 ```swift
-engine.setPosition(fen: "startpos")
-engine.goInfinite()
+engine.send("position startpos")
+engine.send("go infinite")
 
 // Let it run for a few seconds, then stop.
 try await Task.sleep(for: .seconds(5))
-engine.stop()
+engine.send("stop")
 
 // Collect the bestmove after stop.
-for await line in engine.cancellationSafeOutput {
+for await line in engine.output {
     if line.hasPrefix("bestmove ") {
         print("Stopped at:", line)
         break
@@ -139,9 +138,9 @@ for await line in engine.cancellationSafeOutput {
 
 ```swift
 // White has 2 minutes, Black has 1 minute 55 seconds, 2s increment each.
-engine.setPosition(fen: "startpos", moves: ["e2e4", "e7e5", "g1f3"])
-engine.go(wtime: 120_000, btime: 115_000, winc: 2_000, binc: 2_000)
-for await line in engine.cancellationSafeOutput {
+engine.send("position startpos moves e2e4 e7e5 g1f3")
+engine.send("go wtime 120000 btime 115000 winc 2000 binc 2000")
+for await line in engine.output {
     if line.hasPrefix("bestmove ") {
         print(line)
         break
@@ -153,12 +152,12 @@ for await line in engine.cancellationSafeOutput {
 
 ```swift
 engine.send("setoption name MultiPV value 3")
-engine.setPosition(fen: "startpos")
-engine.go(depth: 18)
+engine.send("position startpos")
+engine.send("go depth 18")
 
 var candidates: [Int: String] = [:]   // multipv index → first pv move
 
-for await line in engine.cancellationSafeOutput {
+for await line in engine.output {
     if line.hasPrefix("info "),
        let idxRange = line.range(of: "multipv ") {
         let idxStr = line[idxRange.upperBound...].prefix { $0.isNumber }
@@ -174,21 +173,21 @@ for await line in engine.cancellationSafeOutput {
 print(candidates)   // e.g. [1: "e2e4", 2: "d2d4", 3: "g1f3"]
 ```
 
-## Using `setPosition` with a move list
+## Setting a position with a move list
 
 ```swift
 // Start position + first three moves of the Italian Game.
-engine.setPosition(fen: "startpos", moves: ["e2e4", "e7e5", "g1f3", "b8c6", "f1c4"])
-engine.go(depth: 22)
+engine.send("position startpos moves e2e4 e7e5 g1f3 b8c6 f1c4")
+engine.send("go depth 22")
 ```
 
 ## New game between searches
 
 ```swift
 // Reset hash tables between independent positions.
-engine.newGame()
-engine.setPosition(fen: "startpos")
-engine.go(depth: 20)
+engine.send("ucinewgame")
+engine.send("position startpos")
+engine.send("go depth 20")
 ```
 
 ## Tear down

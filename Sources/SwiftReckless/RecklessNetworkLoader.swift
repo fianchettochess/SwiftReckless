@@ -190,7 +190,10 @@ public struct RecklessNetworkLoader: Sendable {
         // Canonical download URL from the RecklessNetworks releases page.
         downloadURL: URL(string:
             "https://github.com/codedeliveryservice/RecklessNetworks/releases/download/networks/v54-5478683c.nnue"
-        )!
+        )!,
+        // Exact size of that file (= the fork's size_of::<Parameters>()), for
+        // RecklessNetworkVerification.trustedSignedBundle.
+        byteCount: 63_266_880
     )
 
     /// A descriptor for one NNUE network.
@@ -199,6 +202,19 @@ public struct RecklessNetworkLoader: Sendable {
         /// Full SHA-256 hex string of the network file.
         public let sha256: String
         public let downloadURL: URL
+        /// Exact size of the network file in bytes, when known. The
+        /// ``RecklessNetworkVerification/trustedSignedBundle`` mode compares
+        /// the file's size with this value instead of hashing. `nil` (the
+        /// default, for synthetic fixtures) makes the trusted mode fall back to
+        /// full verification.
+        public let byteCount: Int?
+
+        init(filename: String, sha256: String, downloadURL: URL, byteCount: Int? = nil) {
+            self.filename = filename
+            self.sha256 = sha256
+            self.downloadURL = downloadURL
+            self.byteCount = byteCount
+        }
 
         /// First 8 hex characters of the SHA-256 (embedded in the filename).
         public var shaPrefix: String { String(sha256.prefix(8)) }
@@ -303,10 +319,29 @@ public struct RecklessNetworkLoader: Sendable {
     ///
     /// A file that already matched in this process, at the same path, size and
     /// modification date, is not hashed again. Twin of SwiftStockfish's
-    /// `StockfishNetworkLoader.requiredNetworksSatisfied(in:)`.
-    public func requiredNetworkSatisfied(in directory: URL) -> Bool {
+    /// `StockfishNetworkLoader.requiredNetworksSatisfied(in:verification:)`.
+    ///
+    /// - Parameter verification: ``RecklessNetworkVerification/full`` (the
+    ///   default) hashes the net. ``RecklessNetworkVerification/trustedSignedBundle``
+    ///   checks only presence and expected byte size; use it ONLY for nets
+    ///   inside a code-signed app bundle.
+    public func requiredNetworkSatisfied(
+        in directory: URL,
+        verification: RecklessNetworkVerification = .full
+    ) -> Bool {
         let url = directory.appendingPathComponent(requiredNetwork.filename)
+        if verification == .trustedSignedBundle, let expected = requiredNetwork.byteCount {
+            return Self.fileSize(at: url) == expected
+        }
         return memo.fileMatches(url, expectedSHA256: requiredNetwork.sha256)
+    }
+
+    /// Size in bytes of a regular file, or `nil` when absent or unreadable.
+    private static func fileSize(at url: URL) -> Int? {
+        guard let attributes = try? FileManager.default.attributesOfItem(atPath: url.path),
+              let size = (attributes[.size] as? NSNumber)?.intValue
+        else { return nil }
+        return size
     }
 
     /// Ensure `directory` contains the required NNUE network.
@@ -607,4 +642,18 @@ public struct RecklessNetworkLoader: Sendable {
         let hex = digest.map { String(format: "%02x", $0) }.joined()
         return hex == expectedSHA256.lowercased()
     }
+}
+
+/// How strictly ``RecklessEngine`` checks the NNUE nets before creating the engine.
+public enum RecklessNetworkVerification: Sendable, Equatable {
+    /// Hash every required net (SHA-256) against its pinned digest, using the
+    /// in-process memo for nets already verified. The right choice for nets
+    /// that were downloaded or live anywhere writable.
+    case full
+    /// Check only that each required net is present and has its expected byte
+    /// size (``RecklessNetworkLoader/Network/byteCount``); no SHA-256. Use this
+    /// ONLY for nets inside a code-signed app bundle, where the code signature
+    /// already guarantees the contents. A net without a known byte count is
+    /// still fully verified.
+    case trustedSignedBundle
 }

@@ -55,7 +55,6 @@ library product to your target.
 | Product | Description |
 |---|---|
 | `SwiftReckless` | High-level Swift API — `RecklessEngine` + `RecklessNetworkLoader`. Recommended for all consumers. |
-| `CReckless` | Raw C module exposing the four `rk_*` symbols, for custom engine lifecycle management. |
 
 ## Runtime requirement: the NNUE net
 
