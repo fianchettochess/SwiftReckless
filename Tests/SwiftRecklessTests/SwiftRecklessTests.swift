@@ -752,7 +752,7 @@ struct RecklessEngineSmokeTests {
             let output = try #require(engine?.output, "no engine in round \(round)")
             for _ in 0..<200 { engine?.uci() }
             for await _ in output { break }
-            usleep(UInt32(round % 20) * 25)
+            try await Task.sleep(for: .microseconds(round % 20 * 25))
             engine = nil
             // The time limit cancels this wait if the engine never ends.
             for await _ in output {}
