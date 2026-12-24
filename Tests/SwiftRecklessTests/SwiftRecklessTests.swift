@@ -728,6 +728,38 @@ struct RecklessEngineSmokeTests {
         }
     }
 
+    /// Releasing an engine while it prints must never leave its own thread
+    /// holding the last reference: `deinit` would then join the thread it runs
+    /// on, which deadlocks or aborts. Each round floods the output and drops
+    /// the engine at a different moment, then waits for the stream to finish.
+    @Test(
+        "dropping the last reference while output arrives ends the engine",
+        .timeLimit(.minutes(2)),
+        .enabled(
+            if: RecklessEngineSmokeTests.stagedNetDir != nil
+                && !RecklessEngineSmokeTests.isForcedSourceStubBuild,
+            "needs the gitignored dev net staged in rust/networks and a real (non-stub) engine link"
+        )
+    )
+    func droppingTheLastReferenceDuringOutput() async throws {
+        let netDir = try #require(Self.stagedNetDir)
+        // Keeps the shared net loaded, so each round starts quickly.
+        let anchor = try #require(RecklessEngine(networkDirectory: netDir))
+        defer { anchor.shutdown() }
+
+        for round in 0..<200 {
+            var engine = RecklessEngine(networkDirectory: netDir)
+            let output = try #require(engine?.output, "no engine in round \(round)")
+            for _ in 0..<200 { engine?.uci() }
+            for await _ in output { break }
+            usleep(UInt32(round % 20) * 25)
+            engine = nil
+            // The time limit cancels this wait if the engine never ends.
+            for await _ in output {}
+            try Task.checkCancellation()
+        }
+    }
+
     @Test(
         "concurrent engine creation and shutdown leave a live engine's search unchanged",
         .enabled(

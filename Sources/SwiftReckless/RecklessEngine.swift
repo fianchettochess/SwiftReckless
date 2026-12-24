@@ -75,11 +75,16 @@ public final class RecklessEngine: @unchecked Sendable {
     private let teardownLock = NSLock()
     private var isShutdown = false
 
-    // The output stream and its continuation, fed straight from the C
-    // callback on the engine's threads. `AsyncStream.Continuation` is
-    // thread-safe; `.unbounded` keeps lines that arrive before (or between)
-    // reads.
-    private let continuation: AsyncStream<String>.Continuation
+    /// What the C callback feeds on the engine's threads, in place of the
+    /// engine itself: a callback that held the last reference to the engine
+    /// would run `deinit` there, and the engine's thread would join itself.
+    /// `AsyncStream.Continuation` is thread-safe; `.unbounded` keeps lines
+    /// that arrive before (or between) reads.
+    private final class OutputSink: Sendable {
+        let continuation: AsyncStream<String>.Continuation
+        init(_ continuation: AsyncStream<String>.Continuation) { self.continuation = continuation }
+    }
+    private let sink: OutputSink
 
     /// Ordered UCI output lines from the engine, without trailing newlines.
     ///
@@ -124,7 +129,7 @@ public final class RecklessEngine: @unchecked Sendable {
     ) {
         var continuation: AsyncStream<String>.Continuation!
         self.output = AsyncStream(bufferingPolicy: .unbounded) { continuation = $0 }
-        self.continuation = continuation
+        self.sink = OutputSink(continuation)
 
         // A stub build can never start an engine. Say so BEFORE the net check,
         // because otherwise this failure is indistinguishable from a missing
@@ -173,23 +178,22 @@ public final class RecklessEngine: @unchecked Sendable {
         }
         self.engine = ref
 
-        // Bridge `self` into the C callback's `void *context` via an unretained
-        // pointer.  `self` outlives the bridge: `deinit` destroys the Rust
-        // engine (joining its thread) before `self` is deallocated, so the
-        // callback can never fire against a freed object.
-        let context = Unmanaged.passUnretained(self).toOpaque()
+        // The callback gets the sink, never `self`: see `OutputSink`. The sink
+        // outlives the callbacks, because this engine owns it and `deinit`
+        // joins the engine's threads before the engine's properties go.
+        let context = Unmanaged.passUnretained(sink).toOpaque()
         rk_set_output_callback(engine, { linePtr, ctx in
             guard let ctx else { return }
-            let me = Unmanaged<RecklessEngine>.fromOpaque(ctx).takeUnretainedValue()
+            let sink = Unmanaged<OutputSink>.fromOpaque(ctx).takeUnretainedValue()
             guard let linePtr else {
                 // A NULL line is the engine-thread-exit sentinel (a normal quit
                 // OR a contained Rust panic): finish the output stream so a
                 // consumer awaiting it receives EOF rather than hanging forever.
                 // Idempotent with shutdown()'s own finish().
-                me.continuation.finish()
+                sink.continuation.finish()
                 return
             }
-            me.continuation.yield(String(cString: linePtr))
+            sink.continuation.yield(String(cString: linePtr))
         }, context)
     }
 
@@ -217,7 +221,7 @@ public final class RecklessEngine: @unchecked Sendable {
         guard !isShutdown else { return }
         isShutdown = true
         rk_destroy(engine)
-        continuation.finish()
+        sink.continuation.finish()
     }
 
     // MARK: - Convenience UCI commands
