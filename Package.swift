@@ -174,14 +174,8 @@ if useBinaryEngine {
     engineTargets = [
         .binaryTarget(
             name: "RecklessFFI",
-            // NOT committed (gitignored; see the header note): built locally by
-            // Tools/build-xcframework.sh, and by the Release workflow, whose
-            // tagged manifest replaces this `path:` with `url:` + `checksum:`.
-            // The XCFramework carries the full Apple
-            // gamut (10 slices): iOS, iOS-sim, macOS, Mac Catalyst, tvOS
-            // (+sim), watchOS (+sim), visionOS (+sim). tvOS/watchOS/visionOS
-            // are Rust Tier-3, built with a nightly toolchain + `-Z build-std`.
-            path: "Frameworks/RecklessFFI.xcframework"
+            url: "https://github.com/fianchettochess/SwiftReckless/releases/download/0.9.20/RecklessFFI.xcframework.zip",
+            checksum: "08c140b7829c3eff56d0ff4cc394c38797f9a240afac2fcd86a605ebf6733c40"
         ),
         .target(
             name: "CReckless",
